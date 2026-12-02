@@ -14,7 +14,7 @@ import {
   normalizeTeamCityBranch,
   normalizeReleaseCheck,
   offlineServerStatus,
-  parseDeployedBuildsPage,
+  parseDeploymentBuildLog,
   parseTeamCityDiskStatuses,
   parseTeamCityServiceStatuses,
   readInventory,
@@ -106,15 +106,122 @@ test('builds the TeamCity Console payload with the release version properties', 
   })
 })
 
-test('parses deployed component builds from build.html', () => {
-  const html = `<!doctype html><h2>Console :4348</h2><h2>OnDemand :5035</h2><h2>Web :6026</h2><h2>Venio-Next: 34972</h2>`
-  assert.deepEqual(parseDeployedBuildsPage(html), {
-    Console: '4348',
-    OnDemand: '5035',
-    Web: '6026',
-    'Venio-Next': '34972',
+test('reads partial deployments from the pre-deployment snapshot and completed summary', () => {
+  const log = `[08:17:07] : [Step 1/3] Latest available builds:
+[08:17:07] : [Step 1/3]   Web      : 6212
+[08:17:07] : [Step 1/3]   OnDemand : 5147
+[08:17:07] : [Step 1/3]   Console  : 9999
+[08:17:07] : [Step 1/3] Currently deployed builds:
+[08:17:07] : [Step 1/3]   Web      : 6206
+[08:17:07] : [Step 1/3]   OnDemand : 5143
+[08:17:07] : [Step 1/3]   Console  : 4422
+[08:17:07] : [Step 1/3] Deployment decision:
+[08:19:12] : [Step 3/3] Web build      : 6212
+[08:19:12] : [Step 3/3] OnDemand build : 5147
+[08:19:12] : [Step 3/3] Console build  : 9999
+[08:19:12] : [Step 3/3] Successfully deployed: Web, OnDemand`
+  assert.deepEqual(parseDeploymentBuildLog(log), { Web: '6212', OnDemand: '5147', Console: '4422' })
+  assert.deepEqual(parseDeploymentBuildLog(log.split('[08:19:12]')[0]), { Web: '6206', OnDemand: '5143', Console: '4422' })
+  assert.deepEqual(parseDeploymentBuildLog(log.replace('OnDemand build : 5147', 'OnDemand build : unknown')), { Web: '6212', Console: '4422' })
+  assert.equal(parseDeploymentBuildLog('[00:00:00] : [Step 1/3] Latest available builds:\n[00:00:00] : [Step 1/3] Web : 6212'), undefined)
+})
+
+test('reads QC02 component artifact paths without confusing unrelated paths', () => {
+  const log = String.raw`[08:17:24] : [Step 1/1] +\\fs02.ad.veniosystems.com\teamcity\v11.8.4.2\OnDemand\20261201\5146\CloudBinary
+[08:17:24] : [Step 1/1] +\\fs02.ad.veniosystems.com\teamcity\v11.8.4.2\Web\20261201\6211\CloudBinary
+[08:17:24] : [Step 1/1] +\\fs02.ad.veniosystems.com\teamcity\v11.8.4.2\Console\20261127\4419\CloudBinary`
+  assert.deepEqual(parseDeploymentBuildLog(log), { OnDemand: '5146', Web: '6211', Console: '4419' })
+  assert.equal(parseDeploymentBuildLog('No build numbers'), undefined)
+})
+
+test('reads mapped deployment logs and does not use failed deployment output', async (context) => {
+  const savedUrl = process.env.TEAMCITY_URL
+  const savedToken = process.env.TEAMCITY_TOKEN
+  const savedFetch = globalThis.fetch
+  process.env.TEAMCITY_URL = 'https://teamcity.example'
+  process.env.TEAMCITY_TOKEN = 'test-token'
+  context.after(() => {
+    globalThis.fetch = savedFetch
+    if (savedUrl === undefined) delete process.env.TEAMCITY_URL
+    else process.env.TEAMCITY_URL = savedUrl
+    if (savedToken === undefined) delete process.env.TEAMCITY_TOKEN
+    else process.env.TEAMCITY_TOKEN = savedToken
   })
-  assert.equal(parseDeployedBuildsPage('<h1>No build numbers</h1>'), undefined)
+  const server = { name: 'QC-Test', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment' }
+  let status = 'SUCCESS'
+  const requests = []
+  globalThis.fetch = async (url) => {
+    requests.push(String(url))
+    if (String(url).includes('GetBaseSettings')) return Response.json({ venioVersion: '11.8.4.2' })
+    if (String(url).includes('/app/rest/builds?')) {
+      const locator = new URL(url).searchParams.get('locator')
+      if (locator.includes('Mapped_Deployment')) return Response.json({ build: [{ id: 123, number: '5', status }] })
+      return Response.json({ build: [] })
+    }
+    if (String(url).includes('/app/rest/builds/id:123/log')) return new Response('[00:00:00] : [Step 1/3] Currently deployed builds:\n[00:00:00] : [Step 1/3] Web : 12\n[00:00:00] : [Step 1/3] Deployment decision:')
+    throw new Error(`Unexpected request: ${url}`)
+  }
+  const machineStatus = { disks: new Map(), services: new Map() }
+  const success = await getServerStatus(server, machineStatus, new Map(), undefined, true)
+  assert.deepEqual(success.deployedBuilds, { Web: '12' })
+  assert.ok(requests.some((url) => url.includes('/id:123/log')))
+  assert.ok(requests.every((url) => !url.includes('build.html')))
+  requests.length = 0
+  status = 'FAILURE'
+  const failure = await getServerStatus(server, machineStatus, new Map(), undefined, true)
+  assert.equal(failure.deployedBuilds, undefined)
+  assert.match(failure.deployment.reason, /did not succeed/)
+  assert.ok(requests.every((url) => !url.includes('/log')))
+})
+
+test('reconstructs missing components from earlier runs and stops at uncertain history', async (context) => {
+  const savedUrl = process.env.TEAMCITY_URL
+  const savedToken = process.env.TEAMCITY_TOKEN
+  const savedFetch = globalThis.fetch
+  process.env.TEAMCITY_URL = 'https://teamcity.example'
+  process.env.TEAMCITY_TOKEN = 'test-token'
+  context.after(() => {
+    globalThis.fetch = savedFetch
+    if (savedUrl === undefined) delete process.env.TEAMCITY_URL
+    else process.env.TEAMCITY_URL = savedUrl
+    if (savedToken === undefined) delete process.env.TEAMCITY_TOKEN
+    else process.env.TEAMCITY_TOKEN = savedToken
+  })
+  const server = { name: 'QC-Test', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment' }
+  const state = { disks: new Map(), services: new Map() }
+  const log = (summary, selected) => `Latest available builds:\n${summary}\nSuccessfully deployed: ${selected}`
+  const logs = {
+    3: log('Web build : 20\nOnDemand build : 30', 'Web, OnDemand'),
+    2: log('Console build : 10', 'Console'),
+  }
+  let previousStatus = 'SUCCESS'
+  let calls = []
+  globalThis.fetch = async (url) => {
+    url = String(url)
+    calls.push(url)
+    if (url.includes('GetBaseSettings')) return Response.json({ venioVersion: '11.8.4.2' })
+    if (url.includes('/app/rest/builds?')) {
+      const locator = new URL(url).searchParams.get('locator')
+      if (!locator.includes('Mapped_Deployment')) return Response.json({ build: [] })
+      return Response.json({ build: locator.includes('count:20')
+        ? [{ id: 3, status: 'SUCCESS' }, { id: 2, status: previousStatus }]
+        : [{ id: 3, number: '3', status: 'SUCCESS' }] })
+    }
+    const match = url.match(/id:(\d+)\/log/)
+    if (match) return new Response(logs[match[1]] || '')
+    throw new Error(`Unexpected request: ${url}`)
+  }
+  let result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.deepEqual(result.deployedBuilds, { Web: '20', OnDemand: '30', Console: '10' })
+  previousStatus = 'FAILURE'
+  calls = []
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.deepEqual(result.deployedBuilds, { Web: '20', OnDemand: '30' })
+  assert.ok(calls.every((url) => !url.includes('id:2/log')))
+  previousStatus = 'SUCCESS'
+  logs[3] = log('Web build : 20\nOnDemand build : 30', 'Web, OnDemand, Console')
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.deepEqual(result.deployedBuilds, { Web: '20', OnDemand: '30' })
 })
 
 test('compares deployed builds with latest successful TeamCity builds', () => {
