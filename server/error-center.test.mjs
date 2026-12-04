@@ -28,6 +28,39 @@ test('bounds history and clears it', () => {
   assert.deepEqual(getErrors(), [])
 })
 
+test('deployment polling ignores older and superseded failures, and records a current failure only once', () => {
+  clearErrors()
+  const old = { id: 'old-error-test', serverName: 'QC01', status: 'failed', reason: 'Earlier deployment failed', buildId: 10, active: false }
+  const running = { id: 'running-error-test', serverName: 'QC01', status: 'running', reason: 'Deployment running', active: true }
+  recordResponseErrors('/api/deployment-schedules?server=QC01', { schedules: [running, old] })
+  assert.deepEqual(getErrors(), [])
+  recordResponseErrors('/api/deployment-schedules?server=QC01', { schedules: [{ ...old, supersededBy: { id: 11 } }] })
+  assert.deepEqual(getErrors(), [])
+  const failed = { ...old, id: 'new-error-test', reason: 'Current deployment failed', buildId: 12 }
+  const response = { schedules: [failed, old] }
+  recordResponseErrors('/api/deployment-schedules?server=QC01', response)
+  recordResponseErrors('/api/deployment-schedules?server=QC01', response)
+  assert.equal(getErrors().length, 1)
+  assert.equal(getErrors()[0].message, 'Current deployment failed')
+  assert.equal(getErrors()[0].count, 1)
+  assert.equal(getErrors()[0].details.Machine, 'QC01')
+  assert.equal(getErrors()[0].details['Build ID'], 12)
+  clearErrors()
+  recordResponseErrors('/api/deployment-schedules?server=QC01', response)
+  assert.deepEqual(getErrors(), [])
+})
+
+test('deployment history without a machine filter selects the current record per machine', () => {
+  clearErrors()
+  recordResponseErrors('/api/deployment-schedules', { schedules: [
+    { id: 'new-qc1', serverName: 'QC01', status: 'running', active: true },
+    { id: 'failed-qc2', serverName: 'QC02', status: 'failed', reason: 'QC02 failed', active: false },
+    { id: 'old-qc1', serverName: 'QC01', status: 'failed', reason: 'Old QC01 failure', active: false },
+  ] })
+  assert.equal(getErrors().length, 1)
+  assert.equal(getErrors()[0].message, 'QC02 failed')
+})
+
 
 test('records HTTP failures across features with request IDs and without query parameters', async (context) => {
   clearErrors()

@@ -12,6 +12,9 @@ type ErrorInput = { feature: string; message: string; category: string; details?
 
 const maxEntries = 100
 let entries: ErrorEntry[] = []
+// Schedule responses contain history and are polled repeatedly. A saved failure
+// is one event, even when it appears in many responses during this session.
+const seenScheduleFailures = new Set<string>()
 const listeners = new Set<() => void>()
 
 export function getErrors() { return entries }
@@ -47,6 +50,30 @@ export function featureForUrl(url: string) {
 // Only copy known diagnostic fields, never request bodies, response payloads or query strings.
 export function recordResponseErrors(url: string, body: unknown) {
   const feature = featureForUrl(url)
+  const path = url.split('?')[0]
+  if (path === '/api/deployment-schedules' && body && typeof body === 'object') {
+    const schedules = (body as Record<string, unknown>).schedules
+    if (Array.isArray(schedules)) {
+      const currentByMachine = new Map<string, Record<string, unknown>>()
+      for (const value of schedules) {
+        if (!value || typeof value !== 'object' || typeof value.serverName !== 'string') continue
+        const key = value.serverName.toLowerCase()
+        const current = currentByMachine.get(key)
+        if (!current || (!current.active && value.active === true)) currentByMachine.set(key, value)
+      }
+      body = [...currentByMachine.values()].filter((current) => {
+        if (current.supersededBy) return false
+        const eventKey = typeof current.id === 'string' && current.status === 'failed'
+          ? JSON.stringify([current.id, current.status, current.reason]) : undefined
+        if (eventKey && seenScheduleFailures.has(eventKey)) return false
+        if (eventKey) {
+          seenScheduleFailures.add(eventKey)
+          if (seenScheduleFailures.size > 1000) seenScheduleFailures.delete(seenScheduleFailures.values().next().value!)
+        }
+        return true
+      })
+    }
+  }
   let visited = 0
   const visit = (value: unknown, depth: number) => {
     if (!value || typeof value !== 'object' || depth > 8 || visited++ >= 1000) return
@@ -62,6 +89,8 @@ export function recordResponseErrors(url: string, body: unknown) {
       }
       if (typeof item.label === 'string') details.Component = item.label
       else if (typeof item.name === 'string') details.Item = item.name
+      else if (path === '/api/deployment-schedules' && typeof item.serverName === 'string') details.Machine = item.serverName
+      if (path === '/api/deployment-schedules' && typeof item.buildId === 'number') details['Build ID'] = item.buildId
       recordError({ feature, message, category: typeof diagnostic.type === 'string' ? diagnostic.type : 'Reported failure', details })
     }
     for (const [key, child] of Object.entries(item)) if (key !== 'errorDetails') visit(child, depth + 1)
