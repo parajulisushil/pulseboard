@@ -60,6 +60,7 @@ const deploymentScheduler = createDeploymentScheduler({
   filePath: () => path.resolve(projectRoot, process.env.DEPLOYMENT_SCHEDULE_PATH || 'data/deployment-schedules.json'),
   getServer: async (name) => (await readInventory()).find((server) => server.name === name),
   getBuild: getTeamCityBuildProgress,
+  getLatestDeployment: getLatestDeploymentRun,
   isDeploymentBusy: isTeamCityDeploymentBusy,
   queueDeployment: async (server, schedule) => {
     const result = await queueTeamCityDeployment(server, schedule.id)
@@ -643,7 +644,8 @@ async function isTeamCityDeploymentBusy(server) {
   }
   const results = await Promise.all(['queued', 'running'].map(async (state) => {
     const locator = encodeURIComponent(`buildType:(id:${server.deploymentBuildTypeId}),state:${state},defaultFilter:false,count:1`)
-    const data = await getTeamCityJson(`/app/rest/builds?locator=${locator}&fields=build(id)`)
+    const data = await getTeamCityJson(`/app/rest/builds?locator=${locator}&fields=build(id)`, { operation: `Check ${state} deployments`, buildTypeId: server.deploymentBuildTypeId })
+    if (!Array.isArray(data.build)) throw new Error(`TeamCity returned an invalid ${state} deployment list`)
     return Boolean(data.build?.length)
   }))
   return results.some(Boolean)

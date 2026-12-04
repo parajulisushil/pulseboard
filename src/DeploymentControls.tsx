@@ -7,6 +7,7 @@ type Schedule = {
   id: string; serverName: string; mode: 'delay' | 'after_build' | 'immediate'; status: string
   active: boolean; canCancel: boolean; notBefore: string | null; afterBuildId: string | null
   reason: string; buildId?: number; webUrl?: string
+  supersededBy?: { id: number; number?: string; finishedAt?: string; webUrl?: string }
   prerequisite?: { buildId: number; webUrl?: string } | null
 }
 type Build = { buildId: number; buildNumber?: string; buildName?: string; branch?: string; status: string; reason?: string; webUrl?: string }
@@ -124,7 +125,12 @@ export default function DeploymentControls({ serverName, canDeploy, deploying, o
     </div>
     {loadError && <p className="deployment-schedule-error" role="alert">{loadError} <button className="deployment-inline-button" type="button" onClick={() => void refresh()}>Retry</button></p>}
     {actionError && <p className="deployment-schedule-error" role="alert">{actionError}</p>}
-    {current && !['success', 'verification_failed'].includes(current.status) && <div className={`deployment-schedule-status ${current.status}`} aria-live="polite">
+    {current?.supersededBy && <div className="deployment-schedule-status" aria-live="polite">
+      <strong>Latest TeamCity deployment succeeded</strong>
+      <p>The earlier Pulseboard deployment failure was superseded{current.supersededBy.finishedAt ? ` on ${new Date(current.supersededBy.finishedAt).toLocaleString()}` : ''}.</p>
+      {current.supersededBy.webUrl && <a href={current.supersededBy.webUrl} target="_blank" rel="noopener noreferrer">View deployment in TeamCity ↗</a>}
+    </div>}
+    {current && !current.supersededBy && !['success', 'verification_failed'].includes(current.status) && <div className={`deployment-schedule-status ${current.status}`} aria-live="polite">
       <strong>{statusLabels[current.status] || current.status}</strong>
       <p>{current.reason}</p>
       {current.notBefore && <p>Not before {new Date(current.notBefore).toLocaleString()}</p>}

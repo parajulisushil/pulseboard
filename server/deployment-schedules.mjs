@@ -10,7 +10,7 @@ export class DeploymentScheduleError extends Error {
   constructor(message, status = 503) { super(message); this.name = 'DeploymentScheduleError'; this.status = status }
 }
 
-export function createDeploymentScheduler({ filePath, getServer, getBuild, isDeploymentBusy, queueDeployment, teamCityUrl, verifyDeployment, audit = () => {}, now = () => Date.now() }) {
+export function createDeploymentScheduler({ filePath, getServer, getBuild, getLatestDeployment, isDeploymentBusy, queueDeployment, teamCityUrl, verifyDeployment, audit = () => {}, now = () => Date.now() }) {
   let jobs = []
   let loading
   let writes = Promise.resolve()
@@ -102,7 +102,23 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, isDep
 
   async function list(serverName) {
     await load()
-    return jobs.filter((job) => !serverName || key(job.serverName) === key(serverName)).slice().reverse().map(publicJob)
+    const result = jobs.filter((job) => !serverName || key(job.serverName) === key(serverName)).slice().reverse().map(publicJob)
+    if (!getLatestDeployment) return result
+    const newestByServer = new Map()
+    for (const job of result) if (!newestByServer.has(key(job.serverName))) newestByServer.set(key(job.serverName), job)
+    await Promise.all([...newestByServer.values()].map(async (job) => {
+      if (job.status !== 'failed' || job.teamCityUrl !== teamCityUrl()) return
+      try {
+        const server = await getServer(job.serverName)
+        if (!server || server.deploymentBuildTypeId !== job.buildTypeId) return
+        const latest = await getLatestDeployment(server)
+        const sameBuild = job.buildId && String(job.buildId) === String(latest?.id)
+        if (latest?.successful && latest.id && (sameBuild || (Number.isFinite(Date.parse(latest.finishedAt)) && Date.parse(latest.finishedAt) > Date.parse(job.updatedAt)))) {
+          job.supersededBy = { id: latest.id, number: latest.number, finishedAt: latest.finishedAt, webUrl: latest.webUrl }
+        }
+      } catch { /* Keep the recorded failure visible when TeamCity cannot be checked. */ }
+    }))
+    return result
   }
 
   // Called inside guardImmediate: persist intent before submitting, just like scheduled jobs.
@@ -248,7 +264,18 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, isDep
     }
     const server = await getServer(job.serverName)
     if (!server || server.deploymentBuildTypeId !== job.buildTypeId) { await update(id, { status: 'failed', reason: 'The machine or its deployment pipeline changed. Create a new schedule.' }); return }
-    if (await isDeploymentBusy(server)) { await update(id, { status: 'waiting_deployment', reason: 'Another deployment for this machine is active. Waiting for it to finish.' }); return }
+    let busy
+    try { busy = await isDeploymentBusy(server) }
+    catch (error) {
+      const details = error?.teamCityDetails
+      const reason = details?.type === 'HTTP error' ? `TeamCity returned HTTP ${details.httpStatus} while checking for active deployments.`
+        : details?.type === 'Timeout' ? 'TeamCity timed out while checking for active deployments.'
+          : 'Cannot check TeamCity for active deployments.'
+      await update(id, { status: 'waiting_deployment', reason: `${reason} Waiting to retry; no deployment has been submitted.` })
+      audit('deployment_schedule_busy_check_failed', { scheduleId: id, server: job.serverName, ...(details ? { type: details.type, httpStatus: details.httpStatus, operation: details.operation } : {}) })
+      return
+    }
+    if (busy) { await update(id, { status: 'waiting_deployment', reason: 'Another deployment for this machine is active. Waiting for it to finish.' }); return }
     // Persist intent before the external write. A crash or lost response must never auto-submit twice.
     await update(id, { status: 'submitting', reason: 'Submitting the deployment to TeamCity.' })
     let result

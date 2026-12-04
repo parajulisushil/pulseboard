@@ -439,6 +439,44 @@ test('existing deployments delay submission and configuration changes prevent di
   assert.equal(f.calls.length, 1)
 })
 
+test('a newer successful TeamCity deployment supersedes a failed local record without changing history', async (context) => {
+  let latest
+  const f = await fixture(context, { getLatestDeployment: async () => latest })
+  const job = await f.scheduler.create('Machine A', { mode: 'delay', delayMinutes: 1 }, 'operator')
+  f.clock.value += 60000
+  await f.scheduler.tick()
+  f.builds.set('101', { buildId: 101, status: 'failure' })
+  await f.scheduler.tick()
+  latest = { id: 102, successful: true, finishedAt: new Date(f.clock.value - 1000).toISOString() }
+  assert.equal((await f.scheduler.list('Machine A'))[0].supersededBy, undefined)
+  latest = { id: 102, number: '12', successful: true, finishedAt: new Date(f.clock.value + 1000).toISOString(), webUrl: 'https://teamcity.test/build/102' }
+  const current = (await f.scheduler.list('Machine A'))[0]
+  assert.equal(current.status, 'failed')
+  assert.equal(current.supersededBy.id, 102)
+  assert.equal(JSON.parse(await readFile(f.options.filePath, 'utf8')).schedules[0].status, 'failed')
+  assert.equal(JSON.parse(await readFile(f.options.filePath, 'utf8')).schedules[0].supersededBy, undefined)
+  latest = undefined
+  assert.equal((await f.scheduler.list('Machine A'))[0].supersededBy, undefined)
+  assert.equal(job.id, current.id)
+})
+
+test('failed queue checks explain why a due schedule waits and retry without duplicate submissions', async (context) => {
+  let unavailable = true
+  const f = await fixture(context, { isDeploymentBusy: async () => {
+    if (unavailable) throw Object.assign(new Error('unavailable'), { teamCityDetails: { type: 'HTTP error', httpStatus: 403, operation: 'Check queued deployments' } })
+    return false
+  } })
+  await f.scheduler.create('Machine A', { mode: 'delay', delayMinutes: 1 }, 'operator')
+  f.clock.value += 60000
+  await f.scheduler.tick()
+  assert.match((await f.scheduler.list())[0].reason, /HTTP 403/)
+  assert.equal(f.calls.length, 0)
+  unavailable = false
+  await f.scheduler.tick()
+  await f.scheduler.tick()
+  assert.equal(f.calls.length, 1)
+})
+
 test('rejects invalid schedules and failed/unverifiable prerequisites before saving', async (context) => {
   const f = await fixture(context)
   for (const options of [{ mode: 'now' }, { mode: 'delay', delayMinutes: 0 }, { mode: 'delay', delayMinutes: 1441 }, { mode: 'delay', delayMinutes: 1.5 }, { mode: 'after_build', afterBuildId: 'https://untrusted' }]) {
