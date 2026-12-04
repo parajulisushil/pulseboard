@@ -1,4 +1,6 @@
 .deployment-controls{padding:12px 0;border-top:1px solid var(--line);font-size:11px}
+.deployment-jira-option{display:flex;align-items:center;gap:8px;margin:0 0 12px;color:var(--ink);font-size:11px;cursor:pointer}
+.deployment-jira-option input{accent-color:var(--green);margin:0}
 .deployment-control-buttons{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
 .deployment-control-button{border:1px solid #526f61;border-radius:4px;background:#20342b;color:#9fe0bc;padding:7px 10px;font-size:11px;cursor:pointer}
 .deployment-control-button:hover:not(:disabled){background:#294438;border-color:#6a9b82}

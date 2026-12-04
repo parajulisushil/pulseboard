@@ -3,14 +3,14 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 const PENDING = new Set(['waiting_time', 'waiting_build', 'waiting_deployment'])
-const ACTIVE = new Set([...PENDING, 'submitting', 'queued', 'running', 'verifying', 'unconfirmed'])
+const ACTIVE = new Set([...PENDING, 'submitting', 'queued', 'running', 'verifying', 'labeling', 'unconfirmed'])
 const STATES = new Set([...ACTIVE, 'success', 'failed', 'verification_failed', 'cancelled'])
 
 export class DeploymentScheduleError extends Error {
   constructor(message, status = 503) { super(message); this.name = 'DeploymentScheduleError'; this.status = status }
 }
 
-export function createDeploymentScheduler({ filePath, getServer, getBuild, getLatestDeployment, isDeploymentBusy, queueDeployment, teamCityUrl, verifyDeployment, audit = () => {}, now = () => Date.now() }) {
+export function createDeploymentScheduler({ filePath, getServer, getBuild, getLatestDeployment, isDeploymentBusy, queueDeployment, teamCityUrl, verifyDeployment, labelDeployment, audit = () => {}, now = () => Date.now() }) {
   let jobs = []
   let loading
   let writes = Promise.resolve()
@@ -47,7 +47,7 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
         || !STATES.has(job.status) || !['delay', 'after_build', 'immediate'].includes(job.mode)
         || (job.mode === 'delay' && (!job.notBefore || !Number.isFinite(Date.parse(job.notBefore))))
         || (job.mode === 'after_build' && !/^[1-9]\d{0,15}$/.test(String(job.afterBuildId || '')))
-        || (['queued', 'running', 'verifying'].includes(job.status) && !/^[1-9]\d{0,15}$/.test(String(job.buildId || ''))))) {
+        || (['queued', 'running', 'verifying', 'labeling'].includes(job.status) && !/^[1-9]\d{0,15}$/.test(String(job.buildId || ''))))) {
         throw new DeploymentScheduleError('The deployment schedule file is invalid. Restore the file before restarting the API.')
       }
       jobs = data.schedules.map((job) => {
@@ -122,12 +122,13 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
   }
 
   // Called inside guardImmediate: persist intent before submitting, just like scheduled jobs.
-  async function beginImmediate(server, actor) {
+  async function beginImmediate(server, actor, options = {}) {
+    if (options.updateJira !== undefined && typeof options.updateJira !== 'boolean') throw new DeploymentScheduleError('Jira update option must be true or false.', 400)
     if (!locks.has(key(server.name))) throw new DeploymentScheduleError('An immediate deployment must hold the machine lock.')
     if (!teamCityUrl()) throw new DeploymentScheduleError('TeamCity is not configured.')
     const job = {
       id: randomUUID(), serverName: server.name, buildTypeId: server.deploymentBuildTypeId, teamCityUrl: teamCityUrl(),
-      mode: 'immediate', status: 'submitting', notBefore: null, afterBuildId: null,
+      mode: 'immediate', status: 'submitting', notBefore: null, afterBuildId: null, updateJira: options.updateJira === true,
       createdAt: timestamp(), updatedAt: timestamp(), actor, reason: 'Submitting the deployment to TeamCity.',
     }
     await mutate((current) => [...current, job])
@@ -146,6 +147,7 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
   }
 
   async function create(serverName, options, actor) {
+    if (options?.updateJira !== undefined && typeof options.updateJira !== 'boolean') throw new DeploymentScheduleError('Jira update option must be true or false.', 400)
     if (!options || !['delay', 'after_build'].includes(options.mode)) throw new DeploymentScheduleError('Choose a delay or a specific TeamCity build.', 400)
     if (options.mode === 'delay' && (!Number.isInteger(options.delayMinutes) || options.delayMinutes < 1 || options.delayMinutes > 1440)) {
       throw new DeploymentScheduleError('Delay must be a whole number of minutes from 1 to 1440.', 400)
@@ -165,7 +167,7 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
       }
       const job = {
         id: randomUUID(), serverName: server.name, buildTypeId: server.deploymentBuildTypeId, teamCityUrl: origin,
-        mode: options.mode, status: options.mode === 'delay' ? 'waiting_time' : 'waiting_build',
+        mode: options.mode, status: options.mode === 'delay' ? 'waiting_time' : 'waiting_build', updateJira: options.updateJira === true,
         notBefore: options.mode === 'delay' ? new Date(now() + options.delayMinutes * 60000).toISOString() : null,
         afterBuildId: prerequisite ? String(options.afterBuildId) : null,
         prerequisite: prerequisite ? { buildId: prerequisite.buildId, buildNumber: prerequisite.buildNumber, webUrl: prerequisite.webUrl, status: prerequisite.status } : null,
@@ -217,6 +219,21 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
     if (job.teamCityUrl !== teamCityUrl()) {
       if (PENDING.has(job.status)) await update(id, { status: 'failed', reason: 'TeamCity configuration changed. Create a new schedule for the current server.' })
       else if (job.status === 'verifying') await update(id, { status: 'verification_failed', reason: 'Deployment checks stopped because the TeamCity configuration changed.' })
+      else if (job.status === 'labeling') await update(id, { status: 'success', reason: 'Deployment completed.', jira: { status: 'failed', reason: 'Jira labeling stopped because the TeamCity configuration changed.' } })
+      return
+    }
+    if (job.status === 'labeling') {
+      const server = await getServer(job.serverName)
+      let result
+      try {
+        if (!server || server.deploymentBuildTypeId !== job.buildTypeId || !labelDeployment) throw new Error('Jira labeling configuration or machine is unavailable.')
+        result = await labelDeployment(server, job)
+      } catch (error) {
+        result = { status: 'failed', reason: error instanceof Error ? error.message : 'Jira labeling failed.' }
+      }
+      await update(id, { status: verifyDeployment ? 'verifying' : 'success', jira: result,
+        reason: verifyDeployment ? 'Deployment completed. Checking the login page and application services.' : 'Deployment completed.' })
+      audit('deployment_jira_labels', { scheduleId: id, server: job.serverName, buildId: job.buildId, status: result.status })
       return
     }
     if (job.status === 'verifying') {
@@ -244,6 +261,10 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
     if (['queued', 'running'].includes(job.status)) {
       const progress = await getBuild(String(job.buildId))
       if (progress.status === 'unknown' || String(progress.buildId) !== String(job.buildId)) { await update(id, { reason: 'Deployment status is temporarily unavailable. Check TeamCity; no new deployment will be submitted.' }); return }
+      if (progress.status === 'success' && job.updateJira === true) {
+        await update(id, { status: 'labeling', reason: 'Deployment completed. Updating Jira labels.', webUrl: progress.webUrl || job.webUrl })
+        return
+      }
       if (progress.status === 'success' && verifyDeployment) {
         await update(id, { status: 'verifying', verificationAttempts: 0, reason: 'Deployment completed. Checking the login page and application services.', webUrl: progress.webUrl || job.webUrl })
         return

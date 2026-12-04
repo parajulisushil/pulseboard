@@ -10,6 +10,7 @@ import { approvalNotificationSettings, createApprovalNotifier } from './approval
 import { createStorageMonitor, storageNotificationSettings } from './storage-monitor.mjs'
 import { adPasswords, AdPasswordError, readAdResetRequest } from './ad-passwords.mjs'
 import { createDeploymentScheduler, DeploymentScheduleError, readScheduleRequest } from './deployment-schedules.mjs'
+import { createDeploymentJiraLabeler } from './deployment-jira.mjs'
 import { createScheduledJobManager, readScheduledJobRequest, ScheduledJobError } from './scheduled-jobs.mjs'
 import { readRecentSqlError, sqlErrorChecksEnabled } from './sql-errors.mjs'
 import { createInfrastructureMonitor, pingHost, readInfrastructureInventory } from './infrastructure-status.mjs'
@@ -61,6 +62,7 @@ const deploymentScheduler = createDeploymentScheduler({
   getServer: async (name) => (await readInventory()).find((server) => server.name === name),
   getBuild: getTeamCityBuildProgress,
   getLatestDeployment: getLatestDeploymentRun,
+  labelDeployment: createDeploymentJiraLabeler({ getTeamCityJson, getTeamCityBuildLog, parseDeploymentBuildLogDetails, teamCityComponentBuildTypes }),
   isDeploymentBusy: isTeamCityDeploymentBusy,
   queueDeployment: async (server, schedule) => {
     const result = await queueTeamCityDeployment(server, schedule.id)
@@ -1181,7 +1183,7 @@ function parseDeploymentBuildLogDetails(log) {
     if (summary[component]) builds[component] = summary[component]
     else delete builds[component]
   }
-  return { builds, canTrace: Boolean(selected), blocked: [...(selected || [])].filter((component) => !summary[component]) }
+  return { builds, previous, selected: [...(selected || [])], canTrace: Boolean(selected), blocked: [...(selected || [])].filter((component) => !summary[component]) }
 }
 
 function parseDeploymentBuildLog(log) {
@@ -1725,6 +1727,7 @@ const api = createServer(async (request, response) => {
       const server = inventory.find((item) => item.name === serverName)
       if (!server) return send(response, 404, { error: 'Server not found' })
       if (!server.deploymentBuildTypeId) return send(response, 409, { error: 'Deployment pipeline is not configured for this server' })
+      const deploymentOptions = request.headers['content-type'] ? await readScheduleRequest(request) : {}
 
       return await deploymentScheduler.guardImmediate(server.name, async () => {
       const actionKey = serverStatusCacheKey(server.name)
@@ -1740,7 +1743,7 @@ const api = createServer(async (request, response) => {
         deploymentActionLocks.delete(actionKey)
       }
 
-      const trackedJob = await deploymentScheduler.beginImmediate(server, configuredValue('DASHBOARD_USERNAME') || 'development')
+      const trackedJob = await deploymentScheduler.beginImmediate(server, configuredValue('DASHBOARD_USERNAME') || 'development', deploymentOptions)
       deploymentActionLocks.set(actionKey, { startedAt: Date.now() })
       let result
       try {

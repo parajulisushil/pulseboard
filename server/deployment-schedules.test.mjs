@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import test from 'node:test'
-import { createDeploymentScheduler, readScheduleRequest } from './deployment-schedules.mjs'
+import { createDeploymentScheduler, DeploymentScheduleError, readScheduleRequest } from './deployment-schedules.mjs'
 import { api, deploymentScheduler, getTeamCityBuildProgress } from './index.mjs'
 
 async function fixture(context, overrides = {}) {
@@ -524,6 +524,8 @@ test('schedule routes enforce authentication and request verification without qu
   context.mock.method(deploymentScheduler, 'list', async () => [])
   const create = context.mock.method(deploymentScheduler, 'create', async (name, options) => ({ id: 'test-job', serverName: name, ...options, status: 'waiting_time' }))
   const cancel = context.mock.method(deploymentScheduler, 'cancel', async () => ({ status: 'cancelled' }))
+  context.mock.method(deploymentScheduler, 'guardImmediate', async (_name, operation) => operation())
+  const immediate = context.mock.method(deploymentScheduler, 'beginImmediate', async () => { throw new DeploymentScheduleError('Test stopped before TeamCity submission.', 409) })
   api.listen(0, '127.0.0.1')
   await once(api, 'listening')
   context.after(async () => {
@@ -545,6 +547,13 @@ test('schedule routes enforce authentication and request verification without qu
   assert.equal(response.status, 202)
   assert.deepEqual(create.mock.calls[0].arguments, ['Machine A', { mode: 'delay', delayMinutes: 15 }, 'operator'])
   assert.equal((await fetch(`${base}/api/deployment-schedules/test-job/cancel`, { method: 'POST', headers: { authorization, 'x-pulseboard-request': '1' } })).status, 200)
+  for (const options of [{ updateJira: true }, { updateJira: false }]) {
+    const immediateResponse = await fetch(`${base}/api/servers/Dev-QC01/deploy`, {
+      method: 'POST', headers: { authorization, 'content-type': 'application/json', 'x-pulseboard-request': '1' }, body: JSON.stringify(options),
+    })
+    assert.equal(immediateResponse.status, 409)
+    assert.deepEqual(immediate.mock.calls.at(-1).arguments[2], options)
+  }
   assert.equal((await fetch(`${base}/api/deployment-schedules/test-job/recheck`, { method: 'POST', headers: { authorization, 'x-pulseboard-request': '1' } })).status, 404)
 })
 
@@ -569,4 +578,74 @@ test('TeamCity status reader treats cancelled and failed-to-start builds as unsu
   assert.equal(success.status, 'success')
   assert.equal(success.buildName, 'API build')
   assert.equal(success.branch, 'v11.8.5.0')
+})
+
+test('Jira labeling runs only after success and resumes after restart', async (context) => {
+  const label = context.mock.fn(async () => ({ status: 'success', reason: 'done' }))
+  const f = await fixture(context, { labelDeployment: label })
+  const scheduled = await f.scheduler.create('Machine A', { mode: 'delay', delayMinutes: 1, updateJira: true }, 'operator')
+  assert.equal(scheduled.updateJira, true)
+  f.clock.value += 60000
+  await f.scheduler.tick()
+  f.builds.set('101', { buildId: 101, status: 'success' })
+  await f.scheduler.tick()
+  assert.equal((await f.scheduler.list())[0].status, 'labeling')
+  assert.equal(label.mock.callCount(), 0)
+  const restarted = createDeploymentScheduler(f.options)
+  await restarted.tick()
+  const job = (await restarted.list())[0]
+  assert.equal(job.status, 'success')
+  assert.equal(job.jira.status, 'success')
+  assert.equal(label.mock.callCount(), 1)
+})
+
+test('failed deployment never labels Jira', async (context) => {
+  const label = context.mock.fn(async () => ({ status: 'success' }))
+  const f = await fixture(context, { labelDeployment: label })
+  await f.scheduler.create('Machine A', { mode: 'delay', delayMinutes: 1, updateJira: true }, 'operator')
+  f.clock.value += 60000
+  await f.scheduler.tick()
+  f.builds.set('101', { buildId: 101, status: 'failure' })
+  await f.scheduler.tick()
+  assert.equal((await f.scheduler.list())[0].status, 'failed')
+  assert.equal(label.mock.callCount(), 0)
+})
+
+
+test('Jira labeling is off by default for scheduled and immediate deployments', async (context) => {
+  const label = context.mock.fn(async () => ({ status: 'success' }))
+  const f = await fixture(context, { labelDeployment: label })
+  const schedule = await f.scheduler.create('Machine A', { mode: 'delay', delayMinutes: 1 }, 'operator')
+  assert.equal(schedule.updateJira, false)
+  f.clock.value += 60000
+  await f.scheduler.tick()
+  f.builds.set('101', { buildId: 101, status: 'success' })
+  await f.scheduler.tick()
+  assert.equal((await f.scheduler.list('Machine A'))[0].status, 'success')
+  await f.scheduler.guardImmediate('Machine B', async () => {
+    const job = await f.scheduler.beginImmediate(f.servers.get('Machine B'), 'operator')
+    assert.equal(job.updateJira, false)
+    await f.scheduler.finishImmediate(job.id, { status: 'queued', buildId: 101 })
+  })
+  await f.scheduler.tick()
+  assert.equal((await f.scheduler.list('Machine B'))[0].status, 'success')
+  assert.equal(label.mock.callCount(), 0)
+})
+
+test('immediate Jira opt-in persists across restart and rejects invalid options', async (context) => {
+  const label = context.mock.fn(async () => ({ status: 'success' }))
+  const f = await fixture(context, { labelDeployment: label })
+  await assert.rejects(f.scheduler.create('Machine A', { mode: 'delay', delayMinutes: 1, updateJira: 'true' }, 'operator'), { status: 400 })
+  await f.scheduler.guardImmediate('Machine A', async () => {
+    await assert.rejects(f.scheduler.beginImmediate(f.servers.get('Machine A'), 'operator', { updateJira: 'true' }), { status: 400 })
+    const job = await f.scheduler.beginImmediate(f.servers.get('Machine A'), 'operator', { updateJira: true })
+    assert.equal(job.updateJira, true)
+    await f.scheduler.finishImmediate(job.id, { status: 'queued', buildId: 101 })
+  })
+  const restarted = createDeploymentScheduler(f.options)
+  f.builds.set('101', { buildId: 101, status: 'success' })
+  await restarted.tick()
+  await restarted.tick()
+  assert.equal(label.mock.callCount(), 1)
+  assert.equal((await restarted.list())[0].jira.status, 'success')
 })

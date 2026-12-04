@@ -635,28 +635,29 @@ function App() {
     void poll()
   }, [clearPendingAction, refreshServer, showNotice])
 
-  const handleDeployment = useCallback(async (server: Server) => {
+  const handleDeployment = useCallback(async (server: Server, updateJira: boolean) => {
     const deployment = server.deployment
-    if (!deployment?.canDeploy) return
+    if (!deployment?.canDeploy) return false
     const actionKey = `deploy:${server.name}`
-    if (actionInFlight.current.has(actionKey)) return
+    if (actionInFlight.current.has(actionKey)) return false
     const changes = deployment.comparisons
       .filter((comparison) => comparison.status === 'available')
       .map((comparison) => `${comparison.name} ${comparison.deployed || 'unknown'} → ${comparison.available || 'latest'}`)
       .join(', ')
     const release = deployment.branch ? ` from ${deployment.branch}` : ''
-    if (!window.confirm(`Deploy the latest builds${release} to ${server.name}?\n\n${changes}\n\nThis starts the TeamCity deployment pipeline and may log off active users.`)) return
+    if (!window.confirm(`Deploy the latest builds${release} to ${server.name}?\n\n${changes}\n\nThis starts the TeamCity deployment pipeline and may log off active users.${updateJira ? '\n\nJira tickets will be labeled after a successful deployment.' : ''}`)) return false
 
     actionInFlight.current.add(actionKey)
     setPendingActions((current) => [...current, actionKey])
     try {
       const result = await apiRequest<{ status: string; reason?: string; buildId?: number | string }>(
         `/api/servers/${encodeURIComponent(server.name)}/deploy`,
-        { method: 'POST', headers: { 'X-Pulseboard-Request': '1' } },
+        { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Pulseboard-Request': '1' }, body: JSON.stringify({ updateJira }) },
       )
       if (result.status === 'queued' && result.buildId) {
         showNotice(`Deployment to ${server.name} queued in TeamCity...`, 'info', 0)
         pollDeployment(server.name, actionKey, result.buildId)
+        return true
       } else {
         clearPendingAction(actionKey)
         showNotice(result.reason || `Unable to queue deployment to ${server.name}`, 'error')
@@ -665,6 +666,7 @@ function App() {
       clearPendingAction(actionKey)
       showNotice(error instanceof Error ? error.message : `Unable to queue deployment to ${server.name}`, 'error')
     }
+    return false
   }, [clearPendingAction, pollDeployment, showNotice])
 
   const pollComponentBuild = useCallback((component: TeamCityComponent, branch: string, actionKey: string, buildId: number | string) => {
@@ -1099,7 +1101,7 @@ function App() {
                               </div>
                             )}
                             {server.deployment.status === 'unknown' && <div className="deployment-unknown">{server.deployment.reason || 'The installed or TeamCity build numbers could not be read.'}</div>}
-                            {(server.deployment.canSchedule || server.deployment.canDeploy) && <DeploymentControls serverName={server.name} canDeploy={server.deployment.canDeploy} deploying={isDeploying} onDeploy={() => void handleDeployment(server)} onComplete={refreshServer} builds={integrations.teamcity?.builds} />}
+                            {(server.deployment.canSchedule || server.deployment.canDeploy) && <DeploymentControls serverName={server.name} canDeploy={server.deployment.canDeploy} deploying={isDeploying} onDeploy={(updateJira) => handleDeployment(server, updateJira)} onComplete={refreshServer} builds={integrations.teamcity?.builds} />}
                           </div>
                         )
                       })()}
