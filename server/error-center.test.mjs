@@ -85,3 +85,26 @@ test('ignores intentional caller cancellation', async (context) => {
   await assert.rejects(request)
   assert.equal(getErrors().length, 0)
 })
+
+test('records nested machine failures separately with their machine details', () => {
+  clearErrors()
+  const server = (name, ip) => ({ name, ip, deployment: { status: 'unknown', reason: 'Machine release version is unavailable', buildTypeId: `deploy-${name}` } })
+  const response = [server('QC01', '10.0.0.1'), server('QC02', '10.0.0.2')]
+  recordResponseErrors('/api/servers?refresh=1', response)
+  recordResponseErrors('/api/servers/QC01?refresh=1', response[0])
+
+  const errors = getErrors()
+  assert.equal(errors.length, 2)
+  const first = errors.find((entry) => entry.details.Machine === 'QC01')
+  const second = errors.find((entry) => entry.details.Machine === 'QC02')
+  assert.equal(first.count, 2)
+  assert.deepEqual(first.details, { Machine: 'QC01', 'Machine IP': '10.0.0.1', Configuration: 'deploy-QC01' })
+  assert.equal(second.details['Machine IP'], '10.0.0.2')
+  assert.equal(second.count, 1)
+})
+
+test('retains nested component diagnostics alongside machine context', () => {
+  clearErrors()
+  recordResponseErrors('/api/servers', [{ name: 'QC01', ip: '10.0.0.1', services: [{ name: 'Search', status: 'unknown', reason: 'Service check failed', errorDetails: { code: 'TIMEOUT' } }] }])
+  assert.deepEqual(getErrors()[0].details, { 'Connection code': 'TIMEOUT', Machine: 'QC01', 'Machine IP': '10.0.0.1', Item: 'Search' })
+})

@@ -859,10 +859,10 @@ function App() {
           {activeSection === 'errors' && <>
             <section className="page-heading"><div><p className="eyebrow">Diagnostics</p><h1>Errors</h1><p className="subheading">Failures observed across Pulseboard in this browser session. Entries are cleared when the page reloads.</p></div><button type="button" className="refresh-button" disabled={!errors.length} onClick={clearErrors}>Clear errors</button></section>
             <section className="error-center" aria-label="Recent errors">
-              {!errors.length ? <div className="loading-state">No errors recorded in this session.</div> : errors.map((entry) => <article className="error-entry" key={entry.id}>
-                <div className="error-entry-heading"><div><span>{entry.feature} · {entry.category}</span><h2>{entry.message}</h2></div><span className="error-count">{entry.count} {entry.count === 1 ? 'occurrence' : 'occurrences'}</span></div>
+              {!errors.length ? <div className="loading-state">No errors recorded in this session.</div> : errors.map((entry) => <details className="error-entry" key={entry.id}>
+                <summary className="error-entry-heading"><div><span>{entry.feature} · {entry.category}{entry.details.Machine ? ` · ${entry.details.Machine}` : ''}</span><h2>{entry.message}</h2><span className="error-details-prompt">Show details</span></div><span className="error-count">{entry.count} {entry.count === 1 ? 'occurrence' : 'occurrences'}</span></summary>
                 <dl><dt>Last seen</dt><dd><time dateTime={entry.lastSeen}>{new Date(entry.lastSeen).toLocaleString()}</time></dd>{entry.count > 1 && <><dt>First seen</dt><dd><time dateTime={entry.firstSeen}>{new Date(entry.firstSeen).toLocaleString()}</time></dd></>}{Object.entries(entry.details).map(([key, value]) => <div className="error-detail-row" key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
-              </article>)}
+              </details>)}
             </section>
           </>}
           {activeSection === 'ad' && <AdPasswords onResetPending={setAdResetPending} />}

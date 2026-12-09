@@ -75,10 +75,12 @@ export function recordResponseErrors(url: string, body: unknown) {
     }
   }
   let visited = 0
-  const visit = (value: unknown, depth: number) => {
+  const visit = (value: unknown, depth: number, machine?: { name: string; ip: string }) => {
     if (!value || typeof value !== 'object' || depth > 8 || visited++ >= 1000) return
-    if (Array.isArray(value)) { value.forEach((item) => visit(item, depth + 1)); return }
+    if (Array.isArray(value)) { value.forEach((item) => visit(item, depth + 1, machine)); return }
     const item = value as Record<string, unknown>
+    const machineContext = (path === '/api/servers' || path.startsWith('/api/servers/') || path.startsWith('/api/infrastructure')) && typeof item.name === 'string' && typeof item.ip === 'string'
+      ? { name: item.name, ip: item.ip } : machine
     const message = typeof item.reason === 'string' && item.reason ? item.reason : typeof item.message === 'string' ? item.message : ''
     if (['unknown', 'unavailable', 'failed', 'failure'].includes(String(item.status)) && message) {
       const details: Record<string, string | number> = {}
@@ -87,13 +89,15 @@ export function recordResponseErrors(url: string, body: unknown) {
         const field = diagnostic[key]
         if (typeof field === 'string' || typeof field === 'number') details[label] = field
       }
+      if (machineContext) { details.Machine = machineContext.name; details['Machine IP'] = machineContext.ip }
+      if (!details.Configuration && typeof item.buildTypeId === 'string') details.Configuration = item.buildTypeId
       if (typeof item.label === 'string') details.Component = item.label
       else if (typeof item.name === 'string') details.Item = item.name
       else if (path === '/api/deployment-schedules' && typeof item.serverName === 'string') details.Machine = item.serverName
       if (path === '/api/deployment-schedules' && typeof item.buildId === 'number') details['Build ID'] = item.buildId
       recordError({ feature, message, category: typeof diagnostic.type === 'string' ? diagnostic.type : 'Reported failure', details })
     }
-    for (const [key, child] of Object.entries(item)) if (key !== 'errorDetails') visit(child, depth + 1)
+    for (const [key, child] of Object.entries(item)) if (key !== 'errorDetails') visit(child, depth + 1, machineContext)
   }
   visit(body, 0)
 }
