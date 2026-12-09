@@ -7,6 +7,7 @@ type Schedule = {
   id: string; serverName: string; mode: 'delay' | 'after_build' | 'immediate'; status: string
   active: boolean; canCancel: boolean; notBefore: string | null; afterBuildId: string | null
   reason: string; buildId?: number; webUrl?: string; updateJira?: boolean
+  updatedAt?: string
   jira?: { status: string; reason: string; label?: string; updated?: string[]; failed?: string[] }
   supersededBy?: { id: number; number?: string; finishedAt?: string; webUrl?: string }
   prerequisite?: { buildId: number; webUrl?: string } | null
@@ -14,7 +15,8 @@ type Schedule = {
 type Build = { buildId: number; buildNumber?: string; buildName?: string; branch?: string; status: string; reason?: string; webUrl?: string }
 type Props = {
   serverName: string; canDeploy: boolean; deploying: boolean
-  onDeploy: (updateJira: boolean) => Promise<boolean>; onComplete: (name: string) => Promise<void>
+  latestFailure?: { id?: number; finishedAt?: string }
+  onDeploy: (updateJira: boolean, retry: boolean) => Promise<boolean>; onComplete: (name: string) => Promise<void>
   builds?: { id?: number; number?: string; component?: string }[]
 }
 
@@ -25,7 +27,7 @@ const statusLabels: Record<string, string> = {
   success: 'Deployment completed', failed: 'Deployment stopped', cancelled: 'Schedule cancelled', unconfirmed: 'Submission needs review',
 }
 
-export default function DeploymentControls({ serverName, canDeploy, deploying, onDeploy, onComplete, builds = [] }: Props) {
+export default function DeploymentControls({ serverName, canDeploy, deploying, latestFailure, onDeploy, onComplete, builds = [] }: Props) {
   const [schedules, setSchedules] = useState<Schedule[]>([])
   const [loaded, setLoaded] = useState(false)
   const [loadError, setLoadError] = useState('')
@@ -42,8 +44,18 @@ export default function DeploymentControls({ serverName, canDeploy, deploying, o
   const refreshController = useRef<AbortController | null>(null)
   const previewController = useRef<AbortController | null>(null)
   const previousStatuses = useRef(new Map<string, string>())
+  const restoredFailure = useRef<string | null>(null)
   const current = schedules.find((schedule) => schedule.active) || schedules[0]
   const blocked = !loaded || !!loadError || !!current?.active || deploying || pending
+  const failed = !current?.active && ((current?.status === 'failed' && !current.supersededBy) ||
+    (!!latestFailure && (!current || (current.updatedAt && latestFailure.finishedAt && Date.parse(latestFailure.finishedAt) > Date.parse(current.updatedAt)))))
+
+  useEffect(() => {
+    if (current?.status === 'failed' && !current.supersededBy && restoredFailure.current !== current.id) {
+      restoredFailure.current = current.id
+      setUpdateJira(current.updateJira === true)
+    }
+  }, [current])
 
   const refresh = useCallback(async () => {
     if (refreshController.current || actions.current) return
@@ -123,7 +135,7 @@ export default function DeploymentControls({ serverName, canDeploy, deploying, o
   return <div className="deployment-controls">
     <label className="deployment-jira-option"><input type="checkbox" checked={updateJira} disabled={blocked} onChange={(event) => setUpdateJira(event.target.checked)} /> Update Jira tickets after deployment</label>
     <div className="deployment-control-buttons">
-      {canDeploy && <button type="button" className="deployment-control-button" disabled={blocked} onClick={() => void onDeploy(updateJira).then((queued) => { if (queued) setUpdateJira(false) })}>{deploying ? 'Deploying...' : 'Deploy latest now'}</button>}
+      {(canDeploy || failed) && <button type="button" className="deployment-control-button" disabled={blocked} onClick={() => void onDeploy(updateJira, !!failed).then((queued) => { if (queued) setUpdateJira(false); void refresh() })}>{deploying ? 'Deploying...' : failed ? 'Retry deployment now' : 'Deploy latest now'}</button>}
       <button type="button" className="deployment-control-button" disabled={blocked} aria-expanded={expanded} onClick={() => { setExpanded((value) => !value); setActionError('') }}>Schedule deployment</button>
     </div>
     {loadError && <p className="deployment-schedule-error" role="alert">{loadError} <button className="deployment-inline-button" type="button" onClick={() => void refresh()}>Retry</button></p>}

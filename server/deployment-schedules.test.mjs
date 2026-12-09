@@ -122,6 +122,28 @@ test('immediate deployments persist before submission and verify without an open
   assert.equal(f.calls.length, 0)
 })
 
+test('a failed deployment can be retried immediately while active and unconfirmed submissions remain protected', async (context) => {
+  const f = await fixture(context)
+  const server = f.servers.get('Machine A')
+  let first
+  await f.scheduler.guardImmediate(server.name, async () => {
+    first = await f.scheduler.beginImmediate(server, 'operator', { updateJira: true })
+    await f.scheduler.finishImmediate(first.id, { status: 'queued', buildId: 101 })
+  })
+  await assert.rejects(f.scheduler.guardImmediate(server.name, async () => {}), DeploymentScheduleError)
+  f.builds.set('101', { buildId: 101, status: 'failure', reason: 'Deployment failed.' })
+  await f.scheduler.tick()
+  assert.equal((await f.scheduler.list(server.name))[0].status, 'failed')
+
+  await f.scheduler.guardImmediate(server.name, async () => {
+    const retry = await f.scheduler.beginImmediate(server, 'operator', { updateJira: first.updateJira })
+    assert.equal(retry.updateJira, true)
+    await f.scheduler.finishImmediate(retry.id, { status: 'unknown' })
+  })
+  assert.equal((await f.scheduler.list(server.name))[0].status, 'unconfirmed')
+  await assert.rejects(f.scheduler.guardImmediate(server.name, async () => {}), DeploymentScheduleError)
+})
+
 test('unavailable verification stops after three checks without redeploying', async (context) => {
   let checks = 0
   const f = await fixture(context, { verifyDeployment: async () => { checks++; throw new Error('private diagnostic') } })

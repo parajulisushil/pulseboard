@@ -18,6 +18,7 @@ type Deployment = {
   id?: number
   number?: string
   finishedAt?: string
+  successful?: boolean
   webUrl?: string
   buildTypeId: string
   buildTypeUrl?: string
@@ -635,9 +636,9 @@ function App() {
     void poll()
   }, [clearPendingAction, refreshServer, showNotice])
 
-  const handleDeployment = useCallback(async (server: Server, updateJira: boolean) => {
+  const handleDeployment = useCallback(async (server: Server, updateJira: boolean, retry = false) => {
     const deployment = server.deployment
-    if (!deployment?.canDeploy) return false
+    if (!deployment || (!deployment.canDeploy && !(retry && deployment.canSchedule))) return false
     const actionKey = `deploy:${server.name}`
     if (actionInFlight.current.has(actionKey)) return false
     const changes = deployment.comparisons
@@ -645,7 +646,7 @@ function App() {
       .map((comparison) => `${comparison.name} ${comparison.deployed || 'unknown'} → ${comparison.available || 'latest'}`)
       .join(', ')
     const release = deployment.branch ? ` from ${deployment.branch}` : ''
-    if (!window.confirm(`Deploy the latest builds${release} to ${server.name}?\n\n${changes}\n\nThis starts the TeamCity deployment pipeline and may log off active users.${updateJira ? '\n\nJira tickets will be labeled after a successful deployment.' : ''}`)) return false
+    if (!window.confirm(`${retry ? 'Retry deployment of' : 'Deploy'} the latest builds${release} to ${server.name}?${changes ? `\n\n${changes}` : ''}\n\nThis starts the TeamCity deployment pipeline with its latest artifacts and may log off active users.${updateJira ? '\n\nJira tickets will be labeled after a successful deployment.' : ''}`)) return false
 
     actionInFlight.current.add(actionKey)
     setPendingActions((current) => [...current, actionKey])
@@ -1101,7 +1102,7 @@ function App() {
                               </div>
                             )}
                             {server.deployment.status === 'unknown' && <div className="deployment-unknown">{server.deployment.reason || 'The installed or TeamCity build numbers could not be read.'}</div>}
-                            {(server.deployment.canSchedule || server.deployment.canDeploy) && <DeploymentControls serverName={server.name} canDeploy={server.deployment.canDeploy} deploying={isDeploying} onDeploy={(updateJira) => handleDeployment(server, updateJira)} onComplete={refreshServer} builds={integrations.teamcity?.builds} />}
+                            {(server.deployment.canSchedule || server.deployment.canDeploy) && <DeploymentControls serverName={server.name} canDeploy={server.deployment.canDeploy} deploying={isDeploying} latestFailure={server.deployment.successful === false ? { id: server.deployment.id, finishedAt: server.deployment.finishedAt } : undefined} onDeploy={(updateJira, retry) => handleDeployment(server, updateJira, retry)} onComplete={refreshServer} builds={integrations.teamcity?.builds} />}
                           </div>
                         )
                       })()}
