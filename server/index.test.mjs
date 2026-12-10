@@ -6,7 +6,6 @@ import {
   api,
   compareDeploymentBuilds,
   currentTeamCityBranch,
-  extractVenioVersion,
   filterTeamCityBuildsForBranch,
   getServerStatus,
   isReachable,
@@ -26,9 +25,7 @@ import {
   validateRuntimeConfig,
 } from './index.mjs'
 
-test('extracts the machine release version and maps it to a TeamCity branch', () => {
-  assert.equal(extractVenioVersion({ venioVersion: '11.8.5.0' }), '11.8.5.0')
-  assert.equal(extractVenioVersion({ d: '{"venioVersion":{"Version":"11.8.4.0"}}' }), '11.8.4.0')
+test('normalizes release versions to TeamCity branches', () => {
   assert.equal(normalizeTeamCityBranch('11.8.5.0'), 'v11.8.5.0')
   assert.equal(normalizeTeamCityBranch('v11.8.4'), 'v11.8.4.0')
   assert.equal(normalizeTeamCityBranch('not-a-version'), undefined)
@@ -147,12 +144,11 @@ test('reads mapped deployment logs and does not use failed deployment output', a
     if (savedToken === undefined) delete process.env.TEAMCITY_TOKEN
     else process.env.TEAMCITY_TOKEN = savedToken
   })
-  const server = { name: 'QC-Test', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment' }
+  const server = { name: 'QC-Test', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment', releaseBranch: 'v11.8.4.2' }
   let status = 'SUCCESS'
   const requests = []
   globalThis.fetch = async (url) => {
     requests.push(String(url))
-    if (String(url).includes('GetBaseSettings')) return Response.json({ venioVersion: '11.8.4.2' })
     if (String(url).includes('/app/rest/builds?')) {
       const locator = new URL(url).searchParams.get('locator')
       if (locator.includes('Mapped_Deployment')) return Response.json({ build: [{ id: 123, number: '5', status }] })
@@ -174,7 +170,7 @@ test('reads mapped deployment logs and does not use failed deployment output', a
   assert.ok(requests.every((url) => !url.includes('/log')))
 })
 
-test('reconstructs missing components from earlier runs and stops at uncertain history', async (context) => {
+test('compares deployed builds using their uniquely identified TeamCity branch without querying the QC endpoint', async (context) => {
   const savedUrl = process.env.TEAMCITY_URL
   const savedToken = process.env.TEAMCITY_TOKEN
   const savedFetch = globalThis.fetch
@@ -189,6 +185,63 @@ test('reconstructs missing components from earlier runs and stops at uncertain h
   })
   const server = { name: 'QC-Test', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment' }
   const state = { disks: new Map(), services: new Map() }
+  let branchByNumber = { 12: 'v11.8.4.2', 13: 'v11.8.4.2', 14: 'v11.8.4.2' }
+  let ambiguous = false
+  const requests = []
+  globalThis.fetch = async (input) => {
+    const url = String(input)
+    requests.push(url)
+    if (url.includes('/id:123/log')) return new Response('Currently deployed builds:\nWeb : 12\nOnDemand : 13\nConsole : 14\nDeployment decision:')
+    if (url.includes('/app/rest/builds?')) {
+      const locator = new URL(url).searchParams.get('locator')
+      if (locator.includes('Mapped_Deployment')) return Response.json({ build: [{ id: 123, status: 'SUCCESS' }] })
+      const number = locator.match(/number:(\d+)/)?.[1]
+      if (number) {
+        const build = { number, branchName: branchByNumber[number] }
+        return Response.json({ build: ambiguous && number === '12' ? [build, build] : [build] })
+      }
+      assert.match(locator, /branch:v11\.8\.4\.2/)
+      const latest = locator.includes('VenioFRPWixSetup') ? '14' : locator.includes('OnDemandAPI') ? '13' : '15'
+      return Response.json({ build: [{ number: latest }] })
+    }
+    throw new Error(`Unexpected request: ${url}`)
+  }
+  const success = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.equal(success.releaseVersion, '11.8.4.2')
+  assert.equal(success.releaseSource, 'teamcity')
+  assert.equal(success.deployment.branch, 'v11.8.4.2')
+  assert.equal(success.deployment.status, 'available')
+  assert.deepEqual(success.deployment.changedComponents, ['Web'])
+
+  branchByNumber = { ...branchByNumber, 13: 'v11.8.5.0' }
+  const conflicting = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.equal(conflicting.releaseVersion, undefined)
+  assert.equal(conflicting.deployment.status, 'unknown')
+  assert.equal(conflicting.deployment.canDeploy, false)
+
+  branchByNumber[13] = 'v11.8.4.2'
+  ambiguous = true
+  const duplicate = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.equal(duplicate.releaseVersion, undefined)
+  assert.equal(duplicate.deployment.status, 'unknown')
+  assert.ok(requests.length > 0 && requests.every((url) => url.startsWith('https://teamcity.example/')))
+})
+
+test('reconstructs missing components from earlier runs and stops at uncertain history', async (context) => {
+  const savedUrl = process.env.TEAMCITY_URL
+  const savedToken = process.env.TEAMCITY_TOKEN
+  const savedFetch = globalThis.fetch
+  process.env.TEAMCITY_URL = 'https://teamcity.example'
+  process.env.TEAMCITY_TOKEN = 'test-token'
+  context.after(() => {
+    globalThis.fetch = savedFetch
+    if (savedUrl === undefined) delete process.env.TEAMCITY_URL
+    else process.env.TEAMCITY_URL = savedUrl
+    if (savedToken === undefined) delete process.env.TEAMCITY_TOKEN
+    else process.env.TEAMCITY_TOKEN = savedToken
+  })
+  const server = { name: 'QC-Test', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment', releaseBranch: 'v11.8.4.2' }
+  const state = { disks: new Map(), services: new Map() }
   const log = (summary, selected) => `Latest available builds:\n${summary}\nSuccessfully deployed: ${selected}`
   const logs = {
     3: log('Web build : 20\nOnDemand build : 30', 'Web, OnDemand'),
@@ -199,7 +252,6 @@ test('reconstructs missing components from earlier runs and stops at uncertain h
   globalThis.fetch = async (url) => {
     url = String(url)
     calls.push(url)
-    if (url.includes('GetBaseSettings')) return Response.json({ venioVersion: '11.8.4.2' })
     if (url.includes('/app/rest/builds?')) {
       const locator = new URL(url).searchParams.get('locator')
       if (!locator.includes('Mapped_Deployment')) return Response.json({ build: [] })

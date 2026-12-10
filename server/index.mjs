@@ -950,7 +950,7 @@ function teamCityComponentBuildTypes() {
 async function getLatestTeamCityComponentBuilds(branch) {
   const configurations = teamCityComponentBuildTypes()
   if (!branch) {
-    return { builds: {}, missingComponents: configurations.map((configuration) => configuration.name), reason: 'Machine release version is unavailable' }
+    return { builds: {}, missingComponents: configurations.map((configuration) => configuration.name), reason: 'Release branch could not be determined from TeamCity deployment builds' }
   }
   if (!integrationConfigured('TEAMCITY')) {
     return { branch, builds: {}, missingComponents: configurations.map((configuration) => configuration.name), reason: 'TeamCity is not configured' }
@@ -994,6 +994,34 @@ async function getLatestTeamCityComponentBuilds(branch) {
     missingComponents,
     ...(missingComponents.length ? { reason: `Latest TeamCity build unavailable for ${missingComponents.join(', ')}` } : {}),
   }
+}
+
+// Resolve the branch from the actual installed build numbers, never from the
+// deployment pipeline's own branch (which may be unrelated to its artifacts).
+async function branchFromDeployedBuilds(deployedBuilds) {
+  if (!integrationConfigured('TEAMCITY') || !deployedBuilds) return undefined
+  const components = teamCityComponentBuildTypes().filter(({ name }) => deployedBuilds[name])
+  if (!components.length) return undefined
+  const baseUrl = process.env.TEAMCITY_URL.replace(/\/$/, '')
+  const branches = await Promise.all(components.map(async ({ name, buildTypeId }) => {
+    const number = String(deployedBuilds[name])
+    if (!/^\d+$/.test(number)) return undefined
+    try {
+      const locator = encodeURIComponent(`buildType:(id:${buildTypeId}),number:${number},state:finished,status:SUCCESS,personal:false,defaultFilter:false,count:2`)
+      const fields = encodeURIComponent('build(number,branchName)')
+      const response = await fetch(`${baseUrl}/app/rest/builds?locator=${locator}&fields=${fields}`, {
+        headers: { Accept: 'application/json', Authorization: `Bearer ${process.env.TEAMCITY_TOKEN}` },
+        signal: AbortSignal.timeout(10000),
+      })
+      if (!response.ok) return undefined
+      const matches = (await response.json()).build
+      if (!Array.isArray(matches) || matches.length !== 1 || String(matches[0].number) !== number) return undefined
+      return normalizeTeamCityBranch(matches[0].branchName)
+    } catch {
+      return undefined
+    }
+  }))
+  return branches.every((branch) => branch && branch === branches[0]) ? branches[0] : undefined
 }
 
 async function getLatestDeploymentRun(server) {
@@ -1095,19 +1123,6 @@ async function readInventory() {
   return validateInventory(JSON.parse(await readFile(inventoryPath, 'utf8')))
 }
 
-function buildBootstrapSettingsUrl(server) {
-  const host = server.name.trim().replace(/\s+/g, '-').toLowerCase()
-  return `https://${host}.veniosystems.com/VenioWeb/OnDemand/BootstrapService.asmx/GetBaseSettings`
-}
-
-function extractVenioVersion(responseBody) {
-  const settings = typeof responseBody?.d === 'string' ? JSON.parse(responseBody.d) : responseBody?.d || responseBody
-  const candidate = settings?.venioVersion ?? settings?.Version ?? settings?.version
-  const value = candidate && typeof candidate === 'object' ? candidate.Version ?? candidate.version : candidate
-  if (!['string', 'number'].includes(typeof value)) return undefined
-  return String(value).trim() || undefined
-}
-
 function normalizeTeamCityBranch(version) {
   const match = String(version || '').trim().match(/^v?(\d+)\.(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/i)
   if (!match) return undefined
@@ -1135,20 +1150,6 @@ async function readComponentBuildRelease(request) {
   const release = normalizeReleaseCheck(input.release)
   if (!release) throw new Error('Version must use the form 11.8.5.0 or v11.8.5.0')
   return release
-}
-
-async function getDeployedVersion(server) {
-  if (!server.services) return undefined
-  try {
-    const response = await fetch(buildBootstrapSettingsUrl(server), {
-      headers: { Accept: 'application/json', __RequestVerificationToken: 'kdfdk-eirouye' },
-      signal: AbortSignal.timeout(10000),
-    })
-    if (!response.ok) return undefined
-    return extractVenioVersion(await response.json())
-  } catch {
-    return undefined
-  }
 }
 
 // Deployment logs contain both candidate and previously installed numbers. Only
@@ -1268,8 +1269,8 @@ function deploymentStatusForServer(server, deployedBuilds, releaseVersion, relea
   const reason = !deployedBuilds
     ? latestRun && !latestRun.successful ? 'The latest deployment did not succeed; deployed builds are unknown' : 'Deployed build numbers are unavailable from the TeamCity deployment log'
     : !releaseBranch
-      ? 'Machine release version is unavailable'
-      : latestComponents?.reason
+      ? 'Release branch could not be determined from TeamCity deployment builds'
+      : latestComponents?.reason || (comparison.status === 'unknown' ? `Deployed build numbers unavailable for ${comparison.comparisons.filter((item) => !item.deployed).map((item) => item.name).join(', ')}` : undefined)
   return {
     ...latestRun,
     buildTypeId: server.deploymentBuildTypeId,
@@ -1307,15 +1308,16 @@ async function getServerStatus(server, teamCityStatusSource, latestComponentsByB
 
   if (!server.services) return { ...server, status: 'online' }
 
-  const [deployedVersion, latestRun, teamCityStatus, recentDatabaseError] = await Promise.all([
-    getDeployedVersion(server),
+  const [latestRun, teamCityStatus, recentDatabaseError] = await Promise.all([
     getLatestDeploymentRun(server),
     teamCityStatusSource,
     server.group === 'Test machines' && sqlErrorChecksEnabled() ? readRecentSqlError(server) : undefined,
   ])
   const deployedBuilds = await getDeployedBuilds(server, latestRun)
-  const releaseBranch = server.releaseBranch || normalizeTeamCityBranch(deployedVersion)
-  const releaseVersion = deployedVersion || releaseBranch?.replace(/^v/i, '')
+  const inferredBranch = server.releaseBranch ? undefined : await branchFromDeployedBuilds(deployedBuilds)
+  const releaseBranch = server.releaseBranch || inferredBranch
+  const releaseSource = server.releaseBranch ? 'configured' : inferredBranch ? 'teamcity' : undefined
+  const releaseVersion = releaseBranch?.replace(/^v/i, '')
   const latestComponents = server.deploymentBuildTypeId
     ? await latestComponentsForBranch(latestComponentsByBranch, releaseBranch)
     : undefined
@@ -1323,6 +1325,7 @@ async function getServerStatus(server, teamCityStatusSource, latestComponentsByB
   const serverWithData = {
     ...server,
     ...(releaseVersion ? { releaseVersion } : {}),
+    ...(releaseSource ? { releaseSource } : {}),
     ...(deployedBuilds ? { deployedBuilds } : {}),
     ...(deployment ? { deployment } : {}),
     ...(recentDatabaseError ? { recentDatabaseError } : {}),
@@ -1929,7 +1932,6 @@ export {
   getTeamCityComponentActivity,
   compareDeploymentBuilds,
   currentTeamCityBranch,
-  extractVenioVersion,
   filterTeamCityBuildsForBranch,
   getServerStatus,
   isReachable,

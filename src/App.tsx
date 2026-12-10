@@ -65,6 +65,7 @@ type Server = {
   location: string
   status: 'online' | 'offline' | 'unknown'
   releaseVersion?: string
+  releaseSource?: 'configured' | 'teamcity'
   deployedBuilds?: Record<string, string>
   deployment?: Deployment
   services?: Service[]
@@ -1070,10 +1071,10 @@ function App() {
                     {server.group === 'Test machines' && <button type="button" className="server-refresh-button" disabled={isRefreshing} onClick={() => void refreshServer(server.name)} title={`Refresh ${server.name} machine and service status`} aria-label={`Refresh ${server.name} machine and service status`}><span>↻</span>{isRefreshing ? 'Checking...' : server.status === 'offline' ? 'Retry' : 'Refresh'}</button>}
                   </div>
                   {server.group === 'Test machines' && <section className="server-version-panel" aria-label={`${server.name} deployed version`}>
-                    <div className="server-version-heading"><span>Deployed version</span><small>{deploymentTimeLabel(server.deployment?.finishedAt)}</small></div>
+                    <div className="server-version-heading"><span>Deployed version</span><small>{server.deployment?.successful === false ? 'Latest deployment failed · ' : ''}{deploymentTimeLabel(server.deployment?.finishedAt)}</small></div>
                     <div className="server-version-grid">
-                      <div className="server-release-version"><small>Release</small><strong>{server.releaseVersion || 'Unavailable'}</strong></div>
-                      {server.deployedBuilds ? Object.entries(server.deployedBuilds).map(([name, build]) => <div className="server-component-version" key={name}><small>{name}</small><strong>{build}</strong></div>) : <div className="server-component-version unavailable"><small>Component builds</small><strong>Unavailable</strong></div>}
+                      <div className="server-release-version"><small>{server.releaseSource === 'teamcity' ? 'Release · from builds' : server.releaseSource === 'configured' ? 'Release · configured' : 'Release'}</small><strong>{server.releaseVersion || 'Unavailable'}</strong></div>
+                      {['Web', 'OnDemand', 'Console'].map((name) => <div className={`server-component-version${server.deployedBuilds?.[name] ? '' : ' unavailable'}`} key={name}><small>{name}</small><strong>{server.deployedBuilds?.[name] || 'Unavailable'}</strong></div>)}
                     </div>
                   </section>}
                   {server.services ? (
@@ -1084,7 +1085,7 @@ function App() {
                         return (
                           <div className={`deployment-readiness ${server.deployment.status}`}>
                             <div className="deployment-summary">
-                              <div><span>TeamCity comparison{server.deployment.branch ? ` · ${server.deployment.branch}` : ''}</span><strong>{deploymentStatusLabel(server.deployment)}</strong></div>
+                              <div><span>TeamCity comparison{server.deployment.branch ? ` · ${server.deployment.branch}` : ''}{server.releaseSource === 'teamcity' ? ' · inferred from deployed builds' : ''}</span><strong>{deploymentStatusLabel(server.deployment)}</strong></div>
                               {server.deployment.buildTypeUrl && <a href={server.deployment.buildTypeUrl} target="_blank" rel="noopener noreferrer">Pipeline ↗</a>}
                             </div>
                             <div className="build-comparison-list">
