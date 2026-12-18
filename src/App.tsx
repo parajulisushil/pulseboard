@@ -12,7 +12,6 @@ import EnvironmentSettings from './EnvironmentSettings'
 import './App.css'
 
 type Service = { name: string; serviceKey?: string; status: 'running' | 'stopped' | 'unknown' }
-type ServiceAction = 'start' | 'stop' | 'restart'
 type DeploymentComparison = { name: string; deployed?: string; available?: string; status: 'current' | 'available' | 'unknown'; webUrl?: string }
 type Deployment = {
   id?: number
@@ -461,79 +460,6 @@ function App() {
     actionPollTimers.current.delete(actionKey)
   }, [])
 
-  const pollTeamCityAction = useCallback((serverName: string, serviceName: string, action: ServiceAction, actionKey: string, buildId: number | string) => {
-    let attempts = 0
-    let transientFailures = 0
-    const poll = async () => {
-      attempts += 1
-      try {
-        const result = await apiRequest<{ status: string; reason?: string }>(`/api/teamcity/builds/${encodeURIComponent(String(buildId))}`)
-        transientFailures = 0
-        if (result.status === 'queued' || result.status === 'running') {
-          if (attempts < 90) {
-            showNotice(`${action === 'start' ? 'Starting' : action === 'stop' ? 'Stopping' : 'Restarting'} ${serviceName} on ${serverName} via TeamCity...`, 'info', 0)
-            const timer = window.setTimeout(() => void poll(), 2000)
-            actionPollTimers.current.set(actionKey, timer)
-          } else {
-            clearPendingAction(actionKey)
-            showNotice(`TeamCity is still processing ${serviceName}; check the build status`, 'error')
-          }
-          return
-        }
-        clearPendingAction(actionKey)
-        if (result.status === 'success') {
-          showNotice(action === 'restart' ? `${serviceName} restarted successfully on ${serverName}` : `${serviceName} is ${action === 'start' ? 'running' : 'stopped'} on ${serverName}`)
-          void refreshServer(serverName)
-        } else {
-          showNotice(result.reason || `Unable to ${action} ${serviceName}`, 'error')
-        }
-      } catch (error) {
-        transientFailures += 1
-        if (transientFailures < 3 && attempts < 90) {
-          const timer = window.setTimeout(() => void poll(), 2000)
-          actionPollTimers.current.set(actionKey, timer)
-          return
-        }
-        clearPendingAction(actionKey)
-        showNotice(error instanceof Error ? error.message : `Unable to read TeamCity status for ${serviceName}`, 'error')
-      }
-    }
-    void poll()
-  }, [clearPendingAction, refreshServer, showNotice])
-
-  const handleServiceAction = useCallback(async (serverName: string, serviceName: string, action: ServiceAction) => {
-    const actionKey = `${serverName}:${serviceName}`
-    if (actionInFlight.current.has(actionKey)) return
-    if (action === 'stop' && !window.confirm(`Stop ${serviceName} on ${serverName}?`)) return
-    if (action === 'restart' && !window.confirm(`Restart IIS on ${serverName}? Web requests to this test server may be interrupted briefly.`)) return
-
-    actionInFlight.current.add(actionKey)
-    setPendingActions((current) => [...current, actionKey])
-    try {
-      const result = await apiRequest<{ status: string; reason?: string; buildId?: number | string }>(
-        action === 'restart'
-          ? `/api/servers/${encodeURIComponent(serverName)}/iis/restart`
-          : `/api/servers/${encodeURIComponent(serverName)}/services/${encodeURIComponent(serviceName)}/${action}`,
-        { method: 'POST', headers: { 'X-Pulseboard-Request': '1' } },
-      )
-      const expectedStatus = action === 'start' ? 'running' : action === 'stop' ? 'stopped' : 'restarted'
-      if (result.status === expectedStatus) {
-        clearPendingAction(actionKey)
-        showNotice(action === 'restart' ? `IIS restarted successfully on ${serverName}` : `${serviceName} is ${result.status} on ${serverName}`)
-        void refreshServer(serverName)
-      } else if (result.status === 'queued' && result.buildId) {
-        showNotice(`${action === 'start' ? 'Starting' : action === 'stop' ? 'Stopping' : 'Restarting'} ${serviceName} on ${serverName} via TeamCity...`, 'info', 0)
-        pollTeamCityAction(serverName, serviceName, action, actionKey, result.buildId)
-      } else {
-        clearPendingAction(actionKey)
-        showNotice(result.reason || `Unable to ${action} ${serviceName}`, 'error')
-      }
-    } catch (error) {
-      clearPendingAction(actionKey)
-      showNotice(error instanceof Error ? error.message : `Unable to ${action} ${serviceName}`, 'error')
-    }
-  }, [clearPendingAction, pollTeamCityAction, refreshServer, showNotice])
-
   const pollInfrastructureAction = useCallback((serverName: string, action: 'start' | 'stop', actionKey: string) => {
     let attempts = 0
     let transientFailures = 0
@@ -783,21 +709,17 @@ function App() {
   const testMachines = useMemo(() => servers.filter((server) => server.group === 'Test machines'), [servers])
   const deliveryServers = useMemo(() => servers.filter((server) => server.environment === 'CI' || server.teamCityAgent), [servers])
   const visibleServers = testMachines
-  const onlineCount = testMachines.filter((server) => server.status === 'online').length
   const deliveryOnlineCount = deliveryServers.filter((server) => server.status === 'online').length
-  const services = testMachines.flatMap((server) => server.services ?? [])
-  const stoppedServices = services.filter((service) => service.status === 'stopped').length
-  const unknownServices = services.filter((service) => service.status === 'unknown').length
   const infrastructureStorage = infrastructure?.panels.flatMap((panel) => panel.servers.flatMap((server) => server.storage ? [server.storage] : [])) ?? []
-  const diskVolumes = [...testMachines.flatMap((server) => server.diskSpace?.volumes ?? []), ...infrastructureStorage.filter((storage) => storage.status !== 'unknown')]
+  const diskVolumes = infrastructureStorage.filter((storage) => storage.status !== 'unknown')
   const diskAlerts = diskVolumes.filter((volume) => volume.status !== 'healthy')
   const criticalDiskCount = diskVolumes.filter((volume) => volume.status === 'critical').length
-  const unknownDiskMachines = testMachines.filter((server) => server.services && server.diskSpace?.status !== 'available').length + infrastructureStorage.filter((storage) => storage.status === 'unknown').length
+  const unknownDiskMachines = infrastructureStorage.filter((storage) => storage.status === 'unknown').length
   const deploymentComparisons = testMachines.filter((server) => server.deployment)
   const deploymentUpdates = testMachines.filter((server) => server.deployment?.status === 'available')
   const unknownDeployments = deploymentComparisons.filter((server) => server.deployment?.status === 'unknown').length
   const deploymentComponentUpdates = deploymentUpdates.reduce((total, server) => total + (server.deployment?.changedComponents.length || 0), 0)
-  const availability = testMachines.length ? Math.round((onlineCount / testMachines.length) * 100) : null
+  const currentDeployments = deploymentComparisons.filter((server) => server.deployment?.status === 'current').length
   const teamCityComponents = integrations.teamcity?.components ?? []
   const knownTeamCityComponents = teamCityComponents.filter((component) => component.status !== 'unknown')
   const teamCityPendingDetail = knownTeamCityComponents.length
@@ -879,7 +801,7 @@ function App() {
           <section className="overview-page-grid" aria-label="Workspace areas">
             <button type="button" className="overview-page-card servers" onClick={() => navigateTo('servers')}>
               <span className="stat-icon green" aria-hidden="true">▦</span>
-              <span className="overview-page-copy"><small>Test machines</small><strong>{onlineCount}<span> / {testMachines.length} online</span></strong><span>{availability === null ? 'Waiting for machine status' : `${availability}% availability across the daily test environment`}</span></span>
+              <span className="overview-page-copy"><small>Test machines</small><strong>{currentDeployments}<span> / {deploymentComparisons.length} current</span></strong><span>{unknownDeployments ? `${unknownDeployments} comparisons unavailable` : 'Deployment builds compared with TeamCity'}</span></span>
               <span className="overview-page-action">Open test machines →</span>
             </button>
             <button type="button" className="overview-page-card infrastructure" onClick={() => navigateTo('infrastructure')}>
@@ -910,12 +832,11 @@ function App() {
           </section>
 
           <div className="section-header overview-summary-heading">
-            <div><h2>Test environment snapshot</h2><p>Live health and delivery signals from the Test machines page.</p></div>
+            <div><h2>Test environment snapshot</h2><p>Deployment comparisons from the Test machines page.</p></div>
             <button type="button" className="stat-detail-link" onClick={() => navigateTo('servers')}>View machine details →</button>
           </div>
           <section className="stats-grid" aria-label="Infrastructure summary">
-            <div className="stat-card"><span className="stat-icon green">⌁</span><div><small>Test machines online</small><strong>{onlineCount}<span> / {testMachines.length}</span></strong><p className={availability === 100 ? 'positive' : availability === null ? 'muted' : 'warning'}>{availability === null ? 'Waiting for data' : `${availability}% availability`}</p></div></div>
-            <div className="stat-card"><span className="stat-icon amber">◇</span><div><small>Services stopped</small><strong>{stoppedServices}<span> need attention</span></strong><p className={stoppedServices ? 'warning' : 'muted'}>{unknownServices ? `${unknownServices} status unknown` : stoppedServices ? 'Requires action' : 'No stopped services'}</p></div></div>
+            <div className="stat-card"><span className="stat-icon green">⌁</span><div><small>Deployments current</small><strong>{currentDeployments}<span> / {deploymentComparisons.length}</span></strong><p className="muted">Compared with TeamCity builds</p></div></div>
             <div className="stat-card"><span className="stat-icon blue">⇧</span><div><small>Deployments available</small><strong>{deploymentUpdates.length}<span> machines</span></strong><p className={deploymentUpdates.length ? 'warning' : unknownDeployments ? 'muted' : deploymentComparisons.length ? 'positive' : 'muted'}>{deploymentUpdates.length ? `${deploymentComponentUpdates} component updates ready` : unknownDeployments ? `${unknownDeployments} machine comparisons unavailable` : deploymentComparisons.length ? 'All detected builds current' : 'Waiting for data'}</p></div></div>
             <div className="stat-card"><span className="stat-icon purple">◒</span><div><small>Disk space alerts</small><strong>{diskAlerts.length}<span> volumes</span></strong><p className={criticalDiskCount ? 'critical' : diskAlerts.length ? 'warning' : diskVolumes.length ? 'positive' : 'muted'}>{criticalDiskCount ? `${criticalDiskCount} critically low` : diskAlerts.length ? 'Low free space' : unknownDiskMachines ? `${unknownDiskMachines} machines unavailable` : diskVolumes.length ? 'Capacity healthy' : loading ? 'Checking disk capacity' : 'Disk data unavailable'}</p></div></div>
           </section>
@@ -1051,24 +972,22 @@ function App() {
 
           {activeSection === 'servers' && <>
           <section className="page-heading">
-            <div><p className="eyebrow">Daily test environment</p><h1>Test machines</h1><p className="subheading">Monitor daily-use machines, services, deployments, and storage.</p></div>
+            <div><p className="eyebrow">Daily test environment</p><h1>Test machines</h1><p className="subheading">Compare deployed builds with the latest successful TeamCity builds.</p></div>
             <button type="button" className="refresh-button" disabled={loading} onClick={() => void refreshServers(true)} title={refreshTimeTitle(lastRefresh)}><span>↻</span> Refresh <small>{refreshTimeLabel(lastRefresh, loading, serversRefreshFailed)}</small></button>
           </section>
           <div id="server-health" className="section-header">
-            <div><h2>Test machine health</h2><p>Monitor availability, services, and deployed versions.</p></div>
+            <div><h2>Deployment versions</h2><p>Builds are read from each machine's deployment pipeline.</p></div>
           </div>
 
           <section className="server-list" aria-live="polite">
-            {loading && !testMachines.length ? <div className="loading-state">Checking test machine health...</div> : visibleServers.map((server) => {
+            {loading && !testMachines.length ? <div className="loading-state">Checking deployment versions...</div> : visibleServers.map((server) => {
               const isRefreshing = refreshingServers.includes(server.name)
               return (
-                <article className={`server-card ${server.status}`} key={server.name}>
+                <article className="server-card" key={server.name}>
                   <div className="server-main">
-                    <span className={`server-status ${server.status}`} aria-label={server.status} />
                     <div><h3>{server.name}</h3><p>{server.ip} <span>·</span> {server.location}</p></div>
                     <span className="env-tag">{server.environment}</span>
-                    <span className="server-state">{server.status === 'online' ? 'Online' : server.status === 'offline' ? 'Offline' : 'Unknown'}</span>
-                    {server.group === 'Test machines' && <button type="button" className="server-refresh-button" disabled={isRefreshing} onClick={() => void refreshServer(server.name)} title={`Refresh ${server.name} machine and service status`} aria-label={`Refresh ${server.name} machine and service status`}><span>↻</span>{isRefreshing ? 'Checking...' : server.status === 'offline' ? 'Retry' : 'Refresh'}</button>}
+                    <button type="button" className="server-refresh-button" disabled={isRefreshing} onClick={() => void refreshServer(server.name)} title={`Refresh ${server.name} deployment version`} aria-label={`Refresh ${server.name} deployment version`}><span>↻</span>{isRefreshing ? 'Checking...' : 'Refresh'}</button>
                   </div>
                   {server.group === 'Test machines' && <section className="server-version-panel" aria-label={`${server.name} deployed version`}>
                     <div className="server-version-heading"><span>Deployed version</span><small>{server.deployment?.successful === false ? 'Latest deployment failed · ' : ''}{deploymentTimeLabel(server.deployment?.finishedAt)}</small></div>
@@ -1077,7 +996,7 @@ function App() {
                       {['Web', 'OnDemand', 'Console'].map((name) => <div className={`server-component-version${server.deployedBuilds?.[name] ? '' : ' unavailable'}`} key={name}><small>{name}</small><strong>{server.deployedBuilds?.[name] || 'Unavailable'}</strong></div>)}
                     </div>
                   </section>}
-                  {server.services ? (
+                  {server.deployment ? (
                     <div className="service-area">
                       {server.deployment && (() => {
                         const deploymentKey = `deploy:${server.name}`
@@ -1107,61 +1026,8 @@ function App() {
                           </div>
                         )
                       })()}
-                      <div className="disk-space">
-                        <div className="disk-heading"><span>Disk space</span><small>{server.diskSpace?.status === 'available' ? `${server.diskSpace.volumes.length} fixed ${server.diskSpace.volumes.length === 1 ? 'volume' : 'volumes'}` : 'Unavailable'}</small></div>
-                        {server.diskSpace?.volumes.length ? server.diskSpace.volumes.map((volume) => {
-                          const usedPercent = Math.max(0, Math.min(100, 100 - volume.freePercent))
-                          return (
-                            <div className="disk-row" key={volume.name}>
-                              <span className="disk-name">{volume.name}</span>
-                              <div className="disk-meter" role="meter" aria-label={`${server.name} ${volume.name} disk used`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={usedPercent}><span className={volume.status} style={{ width: `${usedPercent}%` }} /></div>
-                              <span className={`disk-free ${volume.status}`}>{formatDiskSize(volume.freeBytes)} free <small>({volume.freePercent}%)</small></span>
-                              <span className="disk-total">of {formatDiskSize(volume.totalBytes)}</span>
-                            </div>
-                          )
-                        }) : <div className="disk-unavailable">Disk capacity was not reported by the status job.</div>}
-                      </div>
-                      <div className="services">
-                        <div className="service-row iis-control">
-                          <span className="service-dot unknown" aria-hidden="true" />
-                          <span className="service-name">IIS web server</span>
-                          <span className="service-status unknown">web control</span>
-                          <button type="button" className="service-action-button restart" disabled={server.status !== 'online' || pendingActions.includes(`${server.name}:IIS`)} onClick={() => void handleServiceAction(server.name, 'IIS', 'restart')} title={server.status === 'online' ? 'Restart IIS' : 'Unavailable while the machine is offline'}>{pendingActions.includes(`${server.name}:IIS`) ? 'Restarting...' : 'Restart IIS'}</button>
-                        </div>
-                        {server.services.map((service) => {
-                        const action: ServiceAction | null = service.status === 'running' ? 'stop' : service.status === 'stopped' ? 'start' : null
-                        const actionKey = `${server.name}:${service.name}`
-                        const isPending = pendingActions.includes(actionKey)
-                        return (
-                          <div className="service-row" key={service.name}>
-                            <span className={`service-dot ${service.status}`} aria-hidden="true" />
-                            <span className="service-name">{service.name}</span>
-                            <span className={`service-status ${service.status}`}>{service.status}</span>
-                            {action && <button type="button" className={`service-action-button ${action}`} disabled={server.status !== 'online' || isPending} onClick={() => void handleServiceAction(server.name, service.name, action)}>{isPending ? `${action === 'start' ? 'Starting' : 'Stopping'}...` : `${action === 'start' ? 'Start' : 'Stop'} service`}</button>}
-                          </div>
-                        )
-                      })}</div>
-                      {server.recentDatabaseError && <div className={`database-error ${server.recentDatabaseError.status}`}>
-                        <div className="database-error-heading"><span>Recent PCD database errors</span><time>Checked {new Date(server.recentDatabaseError.checkedAt).toLocaleString()}</time></div>
-                        {server.recentDatabaseError.status === 'available' && server.recentDatabaseError.errors?.length ? <div className="database-error-list">
-                          {server.recentDatabaseError.aiSummary && <section className={`database-ai-summary ${server.recentDatabaseError.aiSummary.status}`} aria-label="AI summary of newest PCD error">
-                            <div className="database-ai-summary-heading"><strong>AI summary of newest error</strong>{server.recentDatabaseError.aiSummary.status === 'available' && <span>{server.recentDatabaseError.aiSummary.confidence} confidence</span>}</div>
-                            {server.recentDatabaseError.aiSummary.status === 'available' ? <>
-                              <p>{server.recentDatabaseError.aiSummary.summary}</p>
-                              <dl><div><dt>Likely cause</dt><dd>{server.recentDatabaseError.aiSummary.likelyCause}</dd></div><div><dt>Suggested action</dt><dd>{server.recentDatabaseError.aiSummary.suggestedAction}</dd></div></dl>
-                              <small>{server.recentDatabaseError.aiSummary.providerName} · {server.recentDatabaseError.aiSummary.model}{server.recentDatabaseError.aiSummary.incomplete ? ' · Source fields were truncated' : ''} · Verify before acting</small>
-                            </> : <p>{server.recentDatabaseError.aiSummary.reason}</p>}
-                          </section>}
-                          {server.recentDatabaseError.errors.map((error, index) => <details key={`${error.occurredAt || 'unknown'}-${index}`}>
-                            <summary>Exception {index + 1}{error.occurredAt ? ` · ${new Date(error.occurredAt).toLocaleString()}` : ''}</summary>
-                            {error.fields && <dl>{Object.entries(error.fields).map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value ?? 'NULL'}</dd></div>)}</dl>}
-                            {error.reason && <p>{error.reason}</p>}
-                            {error.truncated && <p>Only the first 30 columns are displayed.</p>}
-                          </details>)}
-                        </div> : <p>{server.recentDatabaseError.reason}</p>}
-                      </div>}
                     </div>
-                  ) : <div className="no-app"><span>⊘</span> No application deployed <small>Availability check only</small></div>}
+                  ) : <div className="no-app"><span>⊘</span> No deployment pipeline configured</div>}
                 </article>
               )
             })}

@@ -54,11 +54,11 @@ test('keeps active TeamCity status isolated to the selected branch', () => {
   assert.deepEqual(filterTeamCityBuildsForBranch(builds, 'v11.8.4.0'), [builds[0], builds[2]])
 })
 
-test('offline test machines skip dependent status data and controls', async () => {
+test('offline infrastructure machines skip dependent status data and controls', async () => {
   const server = {
     name: 'Offline-QC',
     ip: '192.0.2.10',
-    group: 'Test machines',
+    group: 'Infrastructure',
     environment: 'QA',
     location: 'Test',
     services: [{ name: 'Search' }, { name: 'Export' }],
@@ -215,8 +215,9 @@ test('compares deployed builds using their uniquely identified TeamCity branch w
     }
     throw new Error(`Unexpected request: ${url}`)
   }
-  const success = await getServerStatus(server, state, new Map(), undefined, true)
+  const success = await getServerStatus(server, { then: () => assert.fail('QC deployment checks must not request service status') }, new Map(), undefined, false)
   assert.deepEqual(success.deployedBuilds, { Web: '6243', OnDemand: '5172', Console: '4457' })
+  assert.equal(success.status, 'unknown')
   assert.equal(success.releaseVersion, '11.8.4.2')
   assert.equal(success.releaseSource, 'teamcity')
   assert.equal(success.deployment.branch, 'v11.8.4.2')

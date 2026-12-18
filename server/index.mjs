@@ -849,6 +849,7 @@ async function getTeamCityMachineStatus(inventory, { force = false, serverName }
       ? inventory.filter((server) => server.name.trim().toLowerCase() === serverName.trim().toLowerCase())
       : inventory
     const targets = serviceStatusTargets(targetInventory)
+    if (!targets.length) return emptyTeamCityMachineStatus()
     const build = await queueTeamCityBuild(process.env.TEAMCITY_SERVICE_BUILD_TYPE_ID, [
       { name: 'env.PULSEBOARD_SERVICE_ACTION', value: 'status' },
       { name: 'env.PULSEBOARD_SERVICE_INVENTORY', value: JSON.stringify(targets) },
@@ -1218,7 +1219,7 @@ function canonicalDeploymentComponent(value) {
 }
 
 async function getDeployedBuilds(server, latestRun) {
-  if (!server.services || !latestRun?.id || !latestRun.successful) return undefined
+  if (!latestRun?.id || !latestRun.successful) return undefined
   const latest = parseDeploymentBuildLogDetails(await getTeamCityBuildLog(latestRun.id))
   if (!latest) return undefined
   const builds = { ...latest.builds }
@@ -1318,6 +1319,27 @@ function offlineServerStatus(server) {
 }
 
 async function getServerStatus(server, teamCityStatusSource, latestComponentsByBranch, teamCityAgentSource, reachableOverride) {
+  if (server.group === 'Test machines') {
+    const latestRun = await getLatestDeploymentRun(server)
+    const deployedBuilds = await getDeployedBuilds(server, latestRun)
+    const inferredBranch = server.releaseBranch ? undefined : await branchFromDeployedBuilds(deployedBuilds)
+    const releaseBranch = server.releaseBranch || inferredBranch
+    const releaseSource = server.releaseBranch ? 'configured' : inferredBranch ? 'teamcity' : undefined
+    const releaseVersion = releaseBranch?.replace(/^v/i, '')
+    const latestComponents = server.deploymentBuildTypeId
+      ? await latestComponentsForBranch(latestComponentsByBranch, releaseBranch)
+      : undefined
+    const deployment = deploymentStatusForServer(server, deployedBuilds, releaseVersion, releaseBranch, latestComponents, latestRun)
+    return {
+      ...server,
+      status: 'unknown',
+      ...(server.services ? { services: server.services.map((service) => ({ ...service, status: 'unknown' })) } : {}),
+      ...(releaseVersion ? { releaseVersion } : {}),
+      ...(releaseSource ? { releaseSource } : {}),
+      ...(deployedBuilds ? { deployedBuilds } : {}),
+      ...(deployment ? { deployment } : {}),
+    }
+  }
   if (server.teamCityAgent) {
     const teamCityAgentInventory = await teamCityAgentSource
     const agentStatus = summarizeTeamCityAgentStatus(server.ip, teamCityAgentInventory)
@@ -1492,7 +1514,7 @@ const api = createServer(async (request, response) => {
     if (request.method === 'GET' && parts.length === 2 && parts[0] === 'api' && parts[1] === 'servers') {
       const inventory = await readInventory()
       const reachability = new Map(await Promise.all(inventory
-        .filter((server) => !server.teamCityAgent)
+        .filter((server) => server.group !== 'Test machines' && !server.teamCityAgent)
         .map(async (server) => [serverStatusCacheKey(server.name), await isReachable(server.ip)])))
       const reachableInventory = inventory.filter((server) => server.teamCityAgent || reachability.get(serverStatusCacheKey(server.name)))
       const teamCityStatus = getTeamCityMachineStatus(reachableInventory, { force: requestUrl.searchParams.has('refresh') })
@@ -1550,8 +1572,8 @@ const api = createServer(async (request, response) => {
       if (serverName === undefined) return send(response, 400, { error: 'Invalid server name' })
       const server = inventory.find((item) => item.name === serverName)
       if (!server) return send(response, 404, { error: 'Server not found' })
-      const reachable = server.teamCityAgent ? false : await isReachable(server.ip)
-      const teamCityStatus = reachable ? getTeamCityMachineStatus(inventory, {
+      const reachable = server.teamCityAgent || server.group === 'Test machines' ? false : await isReachable(server.ip)
+      const teamCityStatus = reachable && server.group !== 'Test machines' ? getTeamCityMachineStatus(inventory, {
           force: requestUrl.searchParams.has('refresh'),
           serverName: server.name,
         }) : undefined

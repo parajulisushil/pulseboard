@@ -1,6 +1,6 @@
 # Pulseboard
 
-Pulseboard is an operations dashboard for checking daily test machines, engineering infrastructure availability, deployed Venio versions, Windows service state, and GitLab/TeamCity activity. The Node API serves the compiled React application on one port, with a small supervisor that supports restarts from the dashboard.
+Pulseboard is an operations dashboard for checking test-machine deployment versions, engineering infrastructure availability, and GitLab/TeamCity activity. The Node API serves the compiled React application on one port, with a small supervisor that supports restarts from the dashboard.
 
 ## Local development
 
@@ -53,11 +53,11 @@ Host, port, or credential changes may require opening the new address or signing
 | `EC2_CONTROL_URL` / `EC2_CONTROL_SIGNING_SECRET` / `EC2_CONTROL_USER_ID` | When EC2 control is enabled | API Gateway URL, shared HMAC secret, and your existing Slack user ID for the Lambda allowlist and `StartedBy` tag |
 | `EC2_CONTROL_TIMEOUT_MS` | No | Lambda request timeout from 1,000 to 60,000 milliseconds; defaults to 15,000 |
 | `SERVICE_CHECKS_ENABLED` | No | Enables direct PowerShell service checks when TeamCity service control is unavailable |
-| `SQL_ERROR_CHECKS_ENABLED` | No | Enables a read-only latest PCD exception query for each test machine |
-| `SQL_USERNAME` / `SQL_PASSWORD` / `SQL_PCD_DATABASE` | When SQL checks are enabled | Shared read-only SQL login and PCD database name; the SQL host is each test machine's inventory IP |
+| `SQL_ERROR_CHECKS_ENABLED` | No | Enables SQL error checks for integrations that request them; test-machine refreshes do not query SQL |
+| `SQL_USERNAME` / `SQL_PASSWORD` / `SQL_PCD_DATABASE` | For SQL diagnostics | Shared read-only SQL login and PCD database name; the SQL host defaults to the machine's inventory IP |
 | `SQL_SERVER` / `SQL_SERVER_DEV_QC01`…`SQL_SERVER_DEV_QC04` | No | Optional shared or per-machine SQL DNS hostname; per-machine values take precedence over the shared value and inventory IP |
 | `SQL_PORT` / `SQL_ENCRYPT` / `SQL_TRUST_SERVER_CERTIFICATE` | No | SQL Server port and TLS settings; defaults are `1433`, `true`, and `false`. Use a DNS hostname when encryption is enabled |
-| `SQL_ERROR_LIMIT` | No | Recent PCD exceptions shown per machine, from 1 to 50; defaults to 5 |
+| `SQL_ERROR_LIMIT` | No | Maximum recent PCD exceptions per query, from 1 to 50; defaults to 5 |
 | `SQL_ERROR_TIME_COLUMN` | No | Exact exception timestamp column when it cannot be detected from a date/time-like column name |
 | `SERVICE_USERNAME` / `SERVICE_PASSWORD` | Direct checks only | Windows remoting account; never returned to the browser |
 | `CURRENT_RELEASE` | TeamCity activity | Exact TeamCity branch checked and triggered, for example `v11.8.5.0` |
@@ -104,7 +104,7 @@ Machine inventory belongs in `config/servers.json`. It is deliberately outside `
 }
 ```
 
-`serviceKey` is optional when the visible service name is also the Windows service name. `deploymentBuildTypeId` is optional and identifies the TeamCity pipeline queued by the machine's **Deploy latest** action. Omitting it keeps a machine manual-only, as with QC04. `releaseBranch` is an optional override; normally Pulseboard derives it from deployed component builds in TeamCity. Test-machine host availability uses the same ICMP probe as the Infrastructure page, so a stopped IIS site does not make an otherwise reachable machine appear offline. Inventory is validated on each read; duplicate names and invalid ports cause readiness to fail instead of producing ambiguous controls.
+`serviceKey` is optional when the visible service name is also the Windows service name. `deploymentBuildTypeId` is optional and identifies the TeamCity pipeline queued by the machine's **Deploy latest** action. Omitting it keeps a machine manual-only, as with QC04. `releaseBranch` is an optional override; normally Pulseboard derives it from deployed component builds in TeamCity. The Test machines page does not check host reachability; it compares deployment logs and successful component builds in TeamCity. Inventory is validated on each read; duplicate names and invalid ports cause readiness to fail instead of producing ambiguous controls.
 
 ### Engineering infrastructure inventory
 
@@ -142,7 +142,7 @@ For machines with `deploymentBuildTypeId`, the API reads component build numbers
 
 Pulseboard looks up each known deployed component build by its exact number and configuration in TeamCity. It uses a release branch only when every known build has exactly one successful match and all matches identify the same release branch. The card labels this release as coming from builds; it is inferred from deployment logs and is not a live machine reading. Ambiguous, missing, or conflicting matches leave the release and comparison unavailable. An inventory `releaseBranch` override takes precedence. On the identified branch, the dashboard compares Console, OnDemand, and Web with the latest successful, non-personal TeamCity builds and shows mismatches as deployment updates.
 
-When `SQL_ERROR_CHECKS_ENABLED=true`, each test-machine refresh reads the newest rows from `tbl_ex_exceptionloginfo`, ordered by its first column descending. `SQL_ERROR_LIMIT` controls the number of rows from 1 to 50 and defaults to 5. The server IP comes from `config/servers.json`; the SQL login and database name stay in `.env` and are never returned to the browser or logs. Give this login read-only access to the PCD exception table. Each row, its detected local-time timestamp, and up to 30 columns are displayed as a collapsed entry in the **Recent PCD database errors** panel. Values are capped at 4,000 characters and binary values are omitted. Missing configuration, connection errors, an empty table, and an unidentified timestamp are shown explicitly rather than treated as a clean result. Set `AI_ERROR_SUMMARIES_ENABLED=true` to send only the newest displayed exception (capped at 20,000 characters) to the configured AI provider. Its plain-language summary, likely cause, suggested action, and confidence appear above the raw errors. Summaries are cached by machine and error content; failed requests cool down for one minute. This is advisory output and must be verified before acting.
+The Test machines page does not query QC services, disk capacity, or SQL errors during refresh. Deployment verification submitted through Pulseboard still checks the login page and configured application services after a successful deployment.
 
 To diagnose a database failure directly from the API host, run `npm run check:sql -- Dev-QC03` (or another inventory test-server name). The command reads `.env`, tests the configured TCP port, connects to PCD, runs the same fixed query, and prints the SQL error code, number, state, and a targeted hint. It never prints `SQL_PASSWORD`.
 
@@ -283,7 +283,7 @@ The API sends these build parameters:
 - `env.PULSEBOARD_TARGET_SERVER`, `env.PULSEBOARD_SERVER_NAME`, and `env.PULSEBOARD_SERVICE_NAME` for an action
 - `env.PULSEBOARD_SERVICE_INVENTORY` for a batched status query
 
-The script emits `PULSEBOARD_SERVICE_STATUS|server|service|status` markers and `PULSEBOARD_DISK_STATUS|server|volume|totalBytes|freeBytes` markers for fixed disks. The `restart_iis` action runs `iisreset.exe /restart /timeout:60` on the selected test server. Successful status results are cached for 30 seconds. Service and IIS actions are audit-logged, confirmed in the UI, and duplicate requests are temporarily rejected.
+The script emits `PULSEBOARD_SERVICE_STATUS|server|service|status` markers and `PULSEBOARD_DISK_STATUS|server|volume|totalBytes|freeBytes` markers for fixed disks. The `restart_iis` action runs `iisreset.exe /restart /timeout:60` on the selected test server. Successful status results are cached for 30 seconds. Service and IIS API actions are audit-logged and duplicate requests are temporarily rejected. The Test machines page no longer displays service controls; deployment verification still requests service status.
 
 The TeamCity step should execute the canonical script file from this repository. Service lists are serialized to JSON before `Invoke-Command` and explicitly flattened after deserialization. This extra flattening is required because Windows PowerShell 5.1 returns a top-level JSON array as one nested `Object[]`, while PowerShell 7 enumerates it. Without it, multiple services and server names collapse into space-separated values.
 
