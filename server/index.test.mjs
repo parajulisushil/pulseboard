@@ -131,6 +131,15 @@ test('reads QC02 component artifact paths without confusing unrelated paths', ()
   assert.equal(parseDeploymentBuildLog('No build numbers'), undefined)
 })
 
+test('reads matched deployment artifacts and maps API to OnDemand', () => {
+  const line = '[12:34:56] : [Step 1/3] &#x20;Matched Web=11.8.5.0/20261218/6243, API=11.8.5.0/20261218/5172, Console=11.8.5.0/20261215/4457'
+  assert.deepEqual(parseDeploymentBuildLog(line), { Web: '6243', OnDemand: '5172', Console: '4457' })
+  assert.deepEqual(parseDeploymentBuildLog('Matched Console=v11.8.5.0/20261215/4457, Web=11.8.5.0/20261218/6243, API=invalid'), { Console: '4457', Web: '6243' })
+  assert.deepEqual(parseDeploymentBuildLog('Currently deployed builds:\nWeb : 6000\nMatched Web=bad, API=11.8.5.0/20261218/5172'), { OnDemand: '5172' })
+  assert.deepEqual(parseDeploymentBuildLog('Matched Web=11.8.5.0/20261218/6243, Web=11.8.5.0/20261218/6244, API=11.8.5.0/20261218/5172'), { OnDemand: '5172' })
+  assert.equal(parseDeploymentBuildLog('Matched Web=11.8.5.0/20261218/6243-extra'), undefined)
+})
+
 test('reads mapped deployment logs and does not use failed deployment output', async (context) => {
   const savedUrl = process.env.TEAMCITY_URL
   const savedToken = process.env.TEAMCITY_TOKEN
@@ -185,41 +194,42 @@ test('compares deployed builds using their uniquely identified TeamCity branch w
   })
   const server = { name: 'QC-Test', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment' }
   const state = { disks: new Map(), services: new Map() }
-  let branchByNumber = { 12: 'v11.8.4.2', 13: 'v11.8.4.2', 14: 'v11.8.4.2' }
+  let branchByNumber = { 6243: 'v11.8.4.2', 5172: 'v11.8.4.2', 4457: 'v11.8.4.2' }
   let ambiguous = false
   const requests = []
   globalThis.fetch = async (input) => {
     const url = String(input)
     requests.push(url)
-    if (url.includes('/id:123/log')) return new Response('Currently deployed builds:\nWeb : 12\nOnDemand : 13\nConsole : 14\nDeployment decision:')
+    if (url.includes('/id:123/log')) return new Response('Matched Web=11.8.5.0/20261218/6243, API=11.8.5.0/20261218/5172, Console=11.8.5.0/20261215/4457')
     if (url.includes('/app/rest/builds?')) {
       const locator = new URL(url).searchParams.get('locator')
       if (locator.includes('Mapped_Deployment')) return Response.json({ build: [{ id: 123, status: 'SUCCESS' }] })
       const number = locator.match(/number:(\d+)/)?.[1]
       if (number) {
         const build = { number, branchName: branchByNumber[number] }
-        return Response.json({ build: ambiguous && number === '12' ? [build, build] : [build] })
+        return Response.json({ build: ambiguous && number === '6243' ? [build, build] : [build] })
       }
       assert.match(locator, /branch:v11\.8\.4\.2/)
-      const latest = locator.includes('VenioFRPWixSetup') ? '14' : locator.includes('OnDemandAPI') ? '13' : '15'
+      const latest = locator.includes('VenioFRPWixSetup') ? '4457' : locator.includes('OnDemandAPI') ? '5172' : '6244'
       return Response.json({ build: [{ number: latest }] })
     }
     throw new Error(`Unexpected request: ${url}`)
   }
   const success = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.deepEqual(success.deployedBuilds, { Web: '6243', OnDemand: '5172', Console: '4457' })
   assert.equal(success.releaseVersion, '11.8.4.2')
   assert.equal(success.releaseSource, 'teamcity')
   assert.equal(success.deployment.branch, 'v11.8.4.2')
   assert.equal(success.deployment.status, 'available')
   assert.deepEqual(success.deployment.changedComponents, ['Web'])
 
-  branchByNumber = { ...branchByNumber, 13: 'v11.8.5.0' }
+  branchByNumber = { ...branchByNumber, 5172: 'v11.8.5.0' }
   const conflicting = await getServerStatus(server, state, new Map(), undefined, true)
   assert.equal(conflicting.releaseVersion, undefined)
   assert.equal(conflicting.deployment.status, 'unknown')
   assert.equal(conflicting.deployment.canDeploy, false)
 
-  branchByNumber[13] = 'v11.8.4.2'
+  branchByNumber[5172] = 'v11.8.4.2'
   ambiguous = true
   const duplicate = await getServerStatus(server, state, new Map(), undefined, true)
   assert.equal(duplicate.releaseVersion, undefined)
@@ -274,6 +284,11 @@ test('reconstructs missing components from earlier runs and stops at uncertain h
   logs[3] = log('Web build : 20\nOnDemand build : 30', 'Web, OnDemand, Console')
   result = await getServerStatus(server, state, new Map(), undefined, true)
   assert.deepEqual(result.deployedBuilds, { Web: '20', OnDemand: '30' })
+  calls = []
+  logs[3] = 'Matched Web=11.8.5.0/20261218/6243, API=invalid, Console=11.8.5.0/20261215/4457'
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.deepEqual(result.deployedBuilds, { Web: '6243', Console: '4457' })
+  assert.ok(calls.every((url) => !url.includes('id:2/log')))
 })
 
 test('compares deployed builds with latest successful TeamCity builds', () => {

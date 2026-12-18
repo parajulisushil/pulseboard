@@ -1152,7 +1152,7 @@ async function readComponentBuildRelease(request) {
   return release
 }
 
-// Deployment logs contain both candidate and previously installed numbers. Only
+// Deployment logs contain both matched artifacts and previously installed numbers. Only
 // combine the pre-deployment snapshot with components explicitly deployed by a
 // successful run; older QC02 logs instead identify the copied artifact paths.
 function parseDeploymentBuildLogDetails(log) {
@@ -1160,10 +1160,24 @@ function parseDeploymentBuildLogDetails(log) {
   const previous = {}
   const summary = {}
   const legacy = {}
+  let matched
   let readingPrevious = false
   let selected
   let structured = false
   for (const line of lines) {
+    const matchedLine = line.match(/^Matched\s+((?:Web|API|Console)\s*=.*)$/i)
+    if (matchedLine) {
+      matched = {}
+      const duplicates = new Set()
+      for (const item of matchedLine[1].split(',')) {
+        const entry = item.trim().match(/^(Web|API|Console)\s*=\s*v?\d+(?:\.\d+)+\/\d{8}\/(\d+)\s*$/i)
+        if (!entry) continue
+        const component = canonicalDeploymentComponent(entry[1])
+        if (component in matched) duplicates.add(component)
+        else matched[component] = entry[2]
+      }
+      for (const component of duplicates) delete matched[component]
+    }
     if (/^Currently deployed builds:/i.test(line)) { readingPrevious = true; structured = true; continue }
     if (/^(?:Latest available builds|Deployment decision):/i.test(line)) { readingPrevious = false; structured = true; continue }
     const old = line.match(/^(Console|OnDemand|Web)\s*:\s*(\d+)\s*$/i)
@@ -1174,6 +1188,13 @@ function parseDeploymentBuildLogDetails(log) {
     if (completed) selected = new Set(completed[1].split(',').map((name) => canonicalDeploymentComponent(name.trim())).filter(Boolean))
     const artifact = line.match(/^\+\\\\[^\\]+\\[^\\]+\\v?\d+(?:\.\d+)+\\(Console|OnDemand|Web)\\\d{8}\\(\d+)\\CloudBinary\s*$/i)
     if (artifact) legacy[canonicalDeploymentComponent(artifact[1])] = artifact[2]
+  }
+  // Matched artifacts alone do not establish which components changed or their
+  // previous numbers. Keep tracing only when a completed summary agrees.
+  if (matched) {
+    const components = [...(selected || [])]
+    const blocked = components.filter((component) => !summary[component] || summary[component] !== matched[component])
+    return { builds: matched, previous, selected: components, canTrace: Boolean(selected) && !blocked.length, blocked, completeSnapshot: true }
   }
   if (!structured) return Object.keys(legacy).length ? { builds: legacy, canTrace: false, blocked: [] } : undefined
   if (Object.keys(summary).length && !selected) return undefined
@@ -1193,7 +1214,7 @@ function parseDeploymentBuildLog(log) {
 }
 
 function canonicalDeploymentComponent(value) {
-  return { console: 'Console', ondemand: 'OnDemand', web: 'Web' }[String(value).toLowerCase()]
+  return { console: 'Console', ondemand: 'OnDemand', api: 'OnDemand', web: 'Web' }[String(value).toLowerCase()]
 }
 
 async function getDeployedBuilds(server, latestRun) {
@@ -1203,7 +1224,7 @@ async function getDeployedBuilds(server, latestRun) {
   const builds = { ...latest.builds }
   const blocked = new Set(latest.blocked)
   const missing = () => ['Console', 'OnDemand', 'Web'].filter((name) => !builds[name] && !blocked.has(name))
-  if (!latest.canTrace || !missing().length) return Object.keys(builds).length ? builds : undefined
+  if (latest.completeSnapshot || !latest.canTrace || !missing().length) return Object.keys(builds).length ? builds : undefined
 
   // Walk only a bounded history from this same mapped pipeline. A failed,
   // unreadable, or unrecognized run is a barrier: it could have changed a
@@ -1228,7 +1249,7 @@ async function getDeployedBuilds(server, latestRun) {
         if (result.builds[name]) builds[name] = result.builds[name]
         else if (result.blocked.includes(name)) blocked.add(name)
       }
-      if (!result.canTrace) break
+      if (result.completeSnapshot || !result.canTrace) break
     }
   } catch {
     // Preserve the components already established, and leave the rest unknown.
