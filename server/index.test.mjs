@@ -137,6 +137,9 @@ test('reads matched deployment artifacts and maps API to OnDemand', () => {
   assert.deepEqual(parseDeploymentBuildLog('Matched Console=v11.8.5.0/20261215/4457, Web=11.8.5.0/20261218/6243, API=invalid'), { Console: '4457', Web: '6243' })
   assert.deepEqual(parseDeploymentBuildLog('Currently deployed builds:\nWeb : 6000\nMatched Web=bad, API=11.8.5.0/20261218/5172'), { OnDemand: '5172' })
   assert.deepEqual(parseDeploymentBuildLog('Matched Web=11.8.5.0/20261218/6243, Web=11.8.5.0/20261218/6244, API=11.8.5.0/20261218/5172'), { OnDemand: '5172' })
+  assert.deepEqual(parseDeploymentBuildLog('Matched Web=11.8.5.0/20261218/6243, Web=bad, API=11.8.5.0/20261218/5172'), { OnDemand: '5172' })
+  assert.deepEqual(parseDeploymentBuildLog('Matched Next=11.8.4.2/36420, API=11.8.4.2/20261218/5173'), { OnDemand: '5173' })
+  assert.equal(parseDeploymentBuildLog('Matched API=11.8.4.2/20261218/5173, Next=11.8.4.2/36420\nValidate QC03 2 verified 0 applied. Changed files in full comparison: 0'), undefined)
   assert.equal(parseDeploymentBuildLog('Matched Web=11.8.5.0/20261218/6243-extra'), undefined)
 })
 
@@ -200,7 +203,9 @@ test('compares deployed builds using their uniquely identified TeamCity branch w
   globalThis.fetch = async (input) => {
     const url = String(input)
     requests.push(url)
-    if (url.includes('/id:123/log')) return new Response('Matched Web=11.8.5.0/20261218/6243, API=11.8.5.0/20261218/5172, Console=11.8.5.0/20261215/4457')
+    if (url.includes('/id:123/log')) return new Response(String.raw`+\\fs02\teamcity\v11.8.4.2\Web\20261218\6243\CloudBinary
++\\fs02\teamcity\v11.8.4.2\OnDemand\20261218\5172\CloudBinary
++\\fs02\teamcity\v11.8.4.2\Console\20261215\4457\CloudBinary`)
     if (url.includes('/app/rest/builds?')) {
       const locator = new URL(url).searchParams.get('locator')
       if (locator.includes('Mapped_Deployment')) return Response.json({ build: [{ id: 123, status: 'SUCCESS' }] })
@@ -236,6 +241,152 @@ test('compares deployed builds using their uniquely identified TeamCity branch w
   assert.equal(duplicate.releaseVersion, undefined)
   assert.equal(duplicate.deployment.status, 'unknown')
   assert.ok(requests.length > 0 && requests.every((url) => url.startsWith('https://teamcity.example/')))
+})
+
+test('uses the matched release from the latest deployment, skipping validation and staging runs', async (context) => {
+  const savedUrl = process.env.TEAMCITY_URL
+  const savedToken = process.env.TEAMCITY_TOKEN
+  const savedFetch = globalThis.fetch
+  process.env.TEAMCITY_URL = 'https://teamcity.example'
+  process.env.TEAMCITY_TOKEN = 'test-token'
+  context.after(() => {
+    globalThis.fetch = savedFetch
+    if (savedUrl === undefined) delete process.env.TEAMCITY_URL
+    else process.env.TEAMCITY_URL = savedUrl
+    if (savedToken === undefined) delete process.env.TEAMCITY_TOKEN
+    else process.env.TEAMCITY_TOKEN = savedToken
+  })
+  const server = { name: 'Dev-QC03', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment' }
+  const state = { disks: new Map(), services: new Map() }
+  const validation = { id: 172805, status: 'SUCCESS', statusText: 'Validate QC03 2 verified 0 applied' }
+  const validation2 = { id: 172800, status: 'SUCCESS', statusText: 'Validate QC03 8 verified 0 applied' }
+  const stage = { id: 172799, status: 'SUCCESS', statusText: 'Stage QC03 1 verified 0 applied' }
+  const deployment = { id: 172741, number: '221', status: 'SUCCESS', statusText: 'Deploy QC03 6 verified 8 applied' }
+  let runs = [validation, validation2, stage, deployment]
+  const logs = {
+    172741: '[18:25:11] : [Step 1/1] Matched Web=11.8.4.2/20261218/6244, API=11.8.4.2/20261218/5173, Console=11.8.4.2/20261215/4455\n[18:41:30] : [Step 1/1] Deploy QC03 6 verified 8 applied. Changed files in full comparison: 8',
+    172707: '[15:52:18] : [Step 1/1] &#x20;Matched Web=11.8.5.0/20261218/6243, API=11.8.5.0/20261218/5172, Console=11.8.5.0/20261215/4457\n[16:18:18] : [Step 1/1] Deploy QC01 6 verified 43 applied. Changed files in full comparison: 43',
+    172805: 'Matched API=11.8.4.2/20261218/5173, Next=11.8.4.2/36420\nValidate QC03 2 verified 0 applied. Changed files in full comparison: 0',
+  }
+  let requests = []
+  globalThis.fetch = async (input) => {
+    const url = String(input)
+    requests.push(url)
+    const logId = url.match(/\/id:(\d+)\/log/)?.[1]
+    if (logId) return new Response(logs[logId] || '')
+    if (url.includes('/app/rest/builds?')) {
+      const locator = new URL(url).searchParams.get('locator')
+      if (locator.includes('Mapped_Deployment')) return Response.json({ build: runs })
+      assert.doesNotMatch(locator, /number:/)
+      const number = locator.includes('VenioFRPWixSetup') ? '4455' : locator.includes('OnDemandAPI') ? '5173' : '6245'
+      return Response.json({ build: [{ number }] })
+    }
+    throw new Error('Unexpected TeamCity request')
+  }
+
+  let result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.equal(result.deployment.id, 172741)
+  assert.deepEqual(result.deployedBuilds, { Web: '6244', OnDemand: '5173', Console: '4455' })
+  assert.equal(result.releaseVersion, '11.8.4.2')
+  assert.equal(result.releaseSource, 'deployment-log')
+  assert.equal(result.deployment.branch, 'v11.8.4.2')
+  assert.equal(result.deployment.status, 'available')
+  assert.deepEqual(result.deployment.changedComponents, ['Web'])
+  assert.ok(requests.every((url) => !url.includes('/id:172805/log') && !url.includes('/id:172800/log') && !url.includes('/id:172799/log')))
+  assert.ok(requests.every((url) => !new URL(url).searchParams.get('locator')?.includes('number:')))
+
+  runs = [{ id: 172707, status: 'SUCCESS', statusText: 'Deploy QC01 6 verified 43 applied' }]
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.deepEqual(result.deployedBuilds, { Web: '6243', OnDemand: '5172', Console: '4457' })
+  assert.equal(result.releaseVersion, '11.8.5.0')
+  assert.equal(result.releaseSource, 'deployment-log')
+
+  logs[172707] = logs[172707].replace('API=11.8.5.0', 'API=11.8.4.2')
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.equal(result.releaseVersion, undefined)
+  assert.equal(result.deployment.canDeploy, false)
+
+  logs[172707] = logs[172707].replace('API=11.8.4.2', 'API=11.8')
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.equal(result.releaseVersion, undefined)
+  assert.equal(result.deployment.canDeploy, false)
+
+  requests = []
+  runs = [validation, { id: 172806, status: 'FAILURE', statusText: 'Deployment failed' }, deployment]
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.equal(result.deployment.id, 172806)
+  assert.equal(result.deployedBuilds, undefined)
+  assert.match(result.deployment.reason, /did not succeed/)
+  assert.ok(requests.every((url) => !url.includes('/log')))
+
+  runs = [validation, validation2, stage]
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.equal(result.deployedBuilds, undefined)
+
+  // A missing statusText must not turn a validation log into a deployment.
+  runs = [{ id: 172805, status: 'SUCCESS' }]
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.equal(result.deployedBuilds, undefined)
+})
+
+test('reconstructs partial matched deployments across validation runs without crossing failures', async (context) => {
+  const savedUrl = process.env.TEAMCITY_URL
+  const savedToken = process.env.TEAMCITY_TOKEN
+  const savedFetch = globalThis.fetch
+  process.env.TEAMCITY_URL = 'https://teamcity.example'
+  process.env.TEAMCITY_TOKEN = 'test-token'
+  context.after(() => {
+    globalThis.fetch = savedFetch
+    if (savedUrl === undefined) delete process.env.TEAMCITY_URL
+    else process.env.TEAMCITY_URL = savedUrl
+    if (savedToken === undefined) delete process.env.TEAMCITY_TOKEN
+    else process.env.TEAMCITY_TOKEN = savedToken
+  })
+  const server = { name: 'QC-Test', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment' }
+  const state = { disks: new Map(), services: new Map() }
+  const latest = { id: 3, status: 'SUCCESS', statusText: 'Deploy QC03 2 verified 8 applied' }
+  let middle = { id: 2, status: 'SUCCESS', statusText: 'Validate QC03 6 verified 0 applied' }
+  const previous = { id: 1, status: 'SUCCESS', statusText: 'Deploy QC03 6 verified 37 applied' }
+  const logs = {
+    3: 'Matched API=11.8.4.2/20261218/5173, Next=11.8.4.2/36420\nDeploy QC03 2 verified 8 applied. Changed files in full comparison: 8',
+    1: 'Matched Web=11.8.4.2/20261217/6200, API=11.8.4.2/20261217/5100, Console=11.8.4.2/20261215/4455\nDeploy QC03 6 verified 37 applied. Changed files in full comparison: 37',
+  }
+  let requests = []
+  globalThis.fetch = async (input) => {
+    const url = String(input)
+    requests.push(url)
+    const logId = url.match(/\/id:(\d+)\/log/)?.[1]
+    if (logId) return new Response(logs[logId] || '')
+    if (url.includes('/app/rest/builds?')) {
+      const locator = new URL(url).searchParams.get('locator')
+      if (locator.includes('Mapped_Deployment')) return Response.json({ build: [latest, middle, previous] })
+      assert.doesNotMatch(locator, /number:/)
+      return Response.json({ build: [{ number: '1' }] })
+    }
+    throw new Error('Unexpected TeamCity request')
+  }
+  let result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.deepEqual(result.deployedBuilds, { OnDemand: '5173', Web: '6200', Console: '4455' })
+  assert.equal(result.releaseVersion, '11.8.4.2')
+  assert.ok(requests.some((url) => url.includes('/id:1/log')))
+  assert.ok(requests.every((url) => !url.includes('/id:2/log')))
+
+  logs[1] = logs[1].replaceAll('11.8.4.2', '11.8.5.0')
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.equal(result.releaseVersion, undefined)
+  assert.equal(result.deployment.canDeploy, false)
+  logs[1] = logs[1].replaceAll('11.8.5.0', '11.8.4.2')
+
+  requests = []
+  middle = { id: 2, status: 'FAILURE', statusText: 'Deployment failed' }
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.deepEqual(result.deployedBuilds, { OnDemand: '5173' })
+  assert.ok(requests.every((url) => !url.includes('/id:1/log')))
+
+  middle = { id: 2, status: 'SUCCESS', statusText: 'Validate QC03 6 verified 0 applied' }
+  logs[3] = 'Matched Web=11.8.4.2/20261218/6244, API=invalid, Console=11.8.4.2/20261215/4455\nDeploy QC03 6 verified 8 applied'
+  result = await getServerStatus(server, state, new Map(), undefined, true)
+  assert.deepEqual(result.deployedBuilds, { Web: '6244', Console: '4455' })
 })
 
 test('reconstructs missing components from earlier runs and stops at uncertain history', async (context) => {

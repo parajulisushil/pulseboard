@@ -64,7 +64,7 @@ type Server = {
   location: string
   status: 'online' | 'offline' | 'unknown'
   releaseVersion?: string
-  releaseSource?: 'configured' | 'teamcity'
+  releaseSource?: 'configured' | 'teamcity' | 'deployment-log'
   deployedBuilds?: Record<string, string>
   deployment?: Deployment
   services?: Service[]
@@ -123,15 +123,15 @@ function sectionFromPath(pathname: string): Section {
 }
 
 function deploymentTimeLabel(value?: string) {
-  if (!value) return 'No recent pipeline run'
+  if (!value) return 'No recent deployment'
   const timestamp = Date.parse(value)
-  if (Number.isNaN(timestamp)) return 'Pipeline time unavailable'
+  if (Number.isNaN(timestamp)) return 'Deployment time unavailable'
   const minutes = Math.floor(Math.max(0, Date.now() - timestamp) / 60000)
-  if (minutes < 1) return 'Pipeline ran just now'
-  if (minutes < 60) return `Pipeline ran ${minutes}m ago`
+  if (minutes < 1) return 'Deployment ran just now'
+  if (minutes < 60) return `Deployment ran ${minutes}m ago`
   const hours = Math.floor(minutes / 60)
-  if (hours < 24) return `Pipeline ran ${hours}h ago`
-  return `Pipeline ran ${Math.floor(hours / 24)}d ago`
+  if (hours < 24) return `Deployment ran ${hours}h ago`
+  return `Deployment ran ${Math.floor(hours / 24)}d ago`
 }
 
 function formatDiskSize(bytes: number) {
@@ -992,7 +992,7 @@ function App() {
                   {server.group === 'Test machines' && <section className="server-version-panel" aria-label={`${server.name} deployed version`}>
                     <div className="server-version-heading"><span>Deployed version</span><small>{server.deployment?.successful === false ? 'Latest deployment failed · ' : ''}{deploymentTimeLabel(server.deployment?.finishedAt)}</small></div>
                     <div className="server-version-grid">
-                      <div className="server-release-version"><small>{server.releaseSource === 'teamcity' ? 'Release · from builds' : server.releaseSource === 'configured' ? 'Release · configured' : 'Release'}</small><strong>{server.releaseVersion || 'Unavailable'}</strong></div>
+                      <div className="server-release-version"><small>{server.releaseSource === 'deployment-log' ? 'Release · from deployment log' : server.releaseSource === 'teamcity' ? 'Release · from builds' : server.releaseSource === 'configured' ? 'Release · configured' : 'Release'}</small><strong>{server.releaseVersion || 'Unavailable'}</strong></div>
                       {['Web', 'OnDemand', 'Console'].map((name) => <div className={`server-component-version${server.deployedBuilds?.[name] ? '' : ' unavailable'}`} key={name}><small>{name}</small><strong>{server.deployedBuilds?.[name] || 'Unavailable'}</strong></div>)}
                     </div>
                   </section>}
@@ -1004,7 +1004,7 @@ function App() {
                         return (
                           <div className={`deployment-readiness ${server.deployment.status}`}>
                             <div className="deployment-summary">
-                              <div><span>TeamCity comparison{server.deployment.branch ? ` · ${server.deployment.branch}` : ''}{server.releaseSource === 'teamcity' ? ' · inferred from deployed builds' : ''}</span><strong>{deploymentStatusLabel(server.deployment)}</strong></div>
+                              <div><span>TeamCity comparison{server.deployment.branch ? ` · ${server.deployment.branch}` : ''}{server.releaseSource === 'deployment-log' ? ' · from deployment log' : server.releaseSource === 'teamcity' ? ' · inferred from deployed builds' : ''}</span><strong>{deploymentStatusLabel(server.deployment)}</strong></div>
                               {server.deployment.buildTypeUrl && <a href={server.deployment.buildTypeUrl} target="_blank" rel="noopener noreferrer">Pipeline ↗</a>}
                             </div>
                             <div className="build-comparison-list">
