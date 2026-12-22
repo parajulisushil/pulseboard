@@ -65,6 +65,7 @@ type Server = {
   status: 'online' | 'offline' | 'unknown'
   releaseVersion?: string
   releaseSource?: 'configured' | 'teamcity' | 'deployment-log'
+  deploymentParameters?: { target: string; release: string; upgradeDatabase: boolean }
   deployedBuilds?: Record<string, string>
   deployment?: Deployment
   services?: Service[]
@@ -138,6 +139,12 @@ function formatDiskSize(bytes: number) {
   const gibibytes = bytes / (1024 ** 3)
   if (gibibytes >= 1) return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 }).format(gibibytes)} GB`
   return `${new Intl.NumberFormat(undefined, { maximumFractionDigits: 0 }).format(bytes / (1024 ** 2))} MB`
+}
+
+function deploymentConfirmationDetails(server: Server) {
+  const parameters = server.deploymentParameters
+  if (!parameters) return 'The TeamCity deployment may log off active users.'
+  return `TeamCity will deploy the latest build of each supported component for release ${parameters.release} to ${parameters.target}. Database upgrades are ${parameters.upgradeDatabase ? 'enabled' : 'disabled'}. Active users may be logged off.`
 }
 
 function deploymentStatusLabel(deployment: Deployment) {
@@ -572,8 +579,8 @@ function App() {
       .filter((comparison) => comparison.status === 'available')
       .map((comparison) => `${comparison.name} ${comparison.deployed || 'unknown'} → ${comparison.available || 'latest'}`)
       .join(', ')
-    const release = deployment.branch ? ` from ${deployment.branch}` : ''
-    if (!window.confirm(`${retry ? 'Retry deployment of' : 'Deploy'} the latest builds${release} to ${server.name}?${changes ? `\n\n${changes}` : ''}\n\nThis starts the TeamCity deployment pipeline with its latest artifacts and may log off active users.${updateJira ? '\n\nJira tickets will be labeled after a successful deployment.' : ''}`)) return false
+    const release = deployment.branch && !server.deploymentParameters ? ` from ${deployment.branch}` : ''
+    if (!window.confirm(`${retry ? 'Retry deployment of' : 'Deploy'} the latest builds${release} to ${server.name}?${changes ? `\n\n${changes}` : ''}\n\n${deploymentConfirmationDetails(server)}${updateJira ? '\n\nJira tickets will be labeled after a successful deployment.' : ''}`)) return false
 
     actionInFlight.current.add(actionKey)
     setPendingActions((current) => [...current, actionKey])
@@ -1004,7 +1011,7 @@ function App() {
                         return (
                           <div className={`deployment-readiness ${server.deployment.status}`}>
                             <div className="deployment-summary">
-                              <div><span>TeamCity comparison{server.deployment.branch ? ` · ${server.deployment.branch}` : ''}{server.releaseSource === 'deployment-log' ? ' · from deployment log' : server.releaseSource === 'teamcity' ? ' · inferred from deployed builds' : ''}</span><strong>{deploymentStatusLabel(server.deployment)}</strong></div>
+                              <div><span>TeamCity comparison{server.deployment.branch ? ` · ${server.deployment.branch}` : ''}{server.deploymentParameters ? ' · configured target release' : server.releaseSource === 'deployment-log' ? ' · from deployment log' : server.releaseSource === 'teamcity' ? ' · inferred from deployed builds' : ''}</span><strong>{deploymentStatusLabel(server.deployment)}</strong></div>
                               {server.deployment.buildTypeUrl && <a href={server.deployment.buildTypeUrl} target="_blank" rel="noopener noreferrer">Pipeline ↗</a>}
                             </div>
                             <div className="build-comparison-list">
@@ -1022,7 +1029,7 @@ function App() {
                               </div>
                             )}
                             {server.deployment.status === 'unknown' && <div className="deployment-unknown">{server.deployment.reason || 'The installed or TeamCity build numbers could not be read.'}</div>}
-                            {(server.deployment.canSchedule || server.deployment.canDeploy) && <DeploymentControls serverName={server.name} canDeploy={server.deployment.canDeploy} deploying={isDeploying} latestFailure={server.deployment.successful === false ? { id: server.deployment.id, finishedAt: server.deployment.finishedAt } : undefined} onDeploy={(updateJira, retry) => handleDeployment(server, updateJira, retry)} onComplete={refreshServer} builds={integrations.teamcity?.builds} />}
+                            {(server.deployment.canSchedule || server.deployment.canDeploy) && <DeploymentControls serverName={server.name} confirmationDetails={deploymentConfirmationDetails(server)} canDeploy={server.deployment.canDeploy} deploying={isDeploying} latestFailure={server.deployment.successful === false ? { id: server.deployment.id, finishedAt: server.deployment.finishedAt } : undefined} onDeploy={(updateJira, retry) => handleDeployment(server, updateJira, retry)} onComplete={refreshServer} builds={integrations.teamcity?.builds} />}
                           </div>
                         )
                       })()}

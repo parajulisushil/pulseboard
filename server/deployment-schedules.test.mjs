@@ -482,6 +482,22 @@ test('a newer successful TeamCity deployment supersedes a failed local record wi
   assert.equal(job.id, current.id)
 })
 
+test('pending schedules retain their target, release and database choice across restarts', async (context) => {
+  const f = await fixture(context)
+  const server = { name: 'Machine A', deploymentBuildTypeId: 'Shared', deploymentParameters: { target: 'QC01', release: '11.8.5.0', upgradeDatabase: true } }
+  let scheduler = f.scheduler
+  for (const change of [{ target: 'QC03' }, { release: '11.8.4.2' }, { upgradeDatabase: false }]) {
+    f.servers.set(server.name, server)
+    await scheduler.create(server.name, { mode: 'delay', delayMinutes: 1 }, 'operator')
+    scheduler = createDeploymentScheduler(f.options)
+    f.servers.set(server.name, { ...server, deploymentParameters: { ...server.deploymentParameters, ...change } })
+    f.clock.value += 60000
+    await scheduler.tick()
+    assert.equal((await scheduler.list(server.name))[0].status, 'failed')
+    assert.equal(f.calls.length, 0)
+  }
+})
+
 test('failed queue checks explain why a due schedule waits and retry without duplicate submissions', async (context) => {
   let unavailable = true
   const f = await fixture(context, { isDeploymentBusy: async () => {
@@ -541,8 +557,10 @@ test('schedule request parser requires a bounded JSON object', async () => {
 })
 
 test('schedule routes enforce authentication and request verification without queuing real builds', async (context) => {
-  const previous = Object.fromEntries(['AUTH_MODE', 'DASHBOARD_USERNAME', 'DASHBOARD_PASSWORD'].map((name) => [name, process.env[name]]))
-  Object.assign(process.env, { AUTH_MODE: 'basic', DASHBOARD_USERNAME: 'operator', DASHBOARD_PASSWORD: 'long-test-api-password' })
+  const previous = Object.fromEntries(['AUTH_MODE', 'DASHBOARD_USERNAME', 'DASHBOARD_PASSWORD', 'TEAMCITY_URL', 'TEAMCITY_TOKEN'].map((name) => [name, process.env[name]]))
+  Object.assign(process.env, { AUTH_MODE: 'basic', DASHBOARD_USERNAME: 'operator', DASHBOARD_PASSWORD: 'long-test-api-password', TEAMCITY_URL: 'https://teamcity.test', TEAMCITY_TOKEN: 'test-token' })
+  const fetchLocal = globalThis.fetch
+  context.mock.method(globalThis, 'fetch', (url, options) => new URL(url).hostname === 'teamcity.test' ? Response.json({ count: 0 }) : fetchLocal(url, options))
   context.mock.method(deploymentScheduler, 'list', async () => [])
   const create = context.mock.method(deploymentScheduler, 'create', async (name, options) => ({ id: 'test-job', serverName: name, ...options, status: 'waiting_time' }))
   const cancel = context.mock.method(deploymentScheduler, 'cancel', async () => ({ status: 'cancelled' }))

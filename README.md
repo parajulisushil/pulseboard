@@ -97,14 +97,19 @@ Machine inventory belongs in `config/servers.json`. It is deliberately outside `
   "group": "Test machines",
   "environment": "QA",
   "location": "East US",
-  "deploymentBuildTypeId": "VenioUS_DeployInQC01_NewDeploy",
+  "deploymentBuildTypeId": "VenioUS_DeployVenio_Run",
+  "deploymentParameters": {
+    "target": "QC01",
+    "release": "11.8.5.0",
+    "upgradeDatabase": true
+  },
   "services": [
     { "name": "Search service", "serviceKey": "VenioSearchService" }
   ]
 }
 ```
 
-`serviceKey` is optional when the visible service name is also the Windows service name. `deploymentBuildTypeId` is optional and identifies the TeamCity pipeline queued by the machine's **Deploy latest** action. Omitting it keeps a machine manual-only, as with QC04. `releaseBranch` is an optional override; normally Pulseboard derives it from the deployment log or deployed component builds in TeamCity. The Test machines page does not check host reachability; it compares deployment logs and successful component builds in TeamCity. Inventory is validated on each read; duplicate names and invalid ports cause readiness to fail instead of producing ambiguous controls.
+`serviceKey` is optional when the visible service name is also the Windows service name. `deploymentBuildTypeId` enables immediate and scheduled deployments. The shared Venio configuration also requires `deploymentParameters` for the machine. QC02 supports host checks only in TeamCity, and QC04 has no Pulseboard deployment mapping. Both machines show component versions as unavailable. The Test machines page gets its version readings from TeamCity deployment logs and component builds. Inventory is validated on each read. Duplicate names and invalid ports cause readiness to fail.
 
 ### Engineering infrastructure inventory
 
@@ -138,9 +143,9 @@ Schedules are persisted in `data/ec2-schedules.json` (override with `EC2_SCHEDUL
 
 Set `teamCityAgent: true` on an infrastructure inventory entry that represents a TeamCity build-agent host. Pulseboard then matches all TeamCity agent instances by the entry's `ip` and uses TeamCity's `connected` state instead of probing TCP port 443. The card also shows the number of connected instances and any current builds.
 
-For machines with `deploymentBuildTypeId`, the API reads component build numbers from the latest finished, non-personal TeamCity deployment log. It checks up to 20 recent runs and skips successful validation and staging runs with a recognized zero-applied summary: their matched artifacts are only candidates. Failed or cancelled runs remain barriers. It recognizes `Matched Web=version/date/build, API=version/date/build, Console=version/date/build`, mapping API to OnDemand on the dashboard, and continues to support older deployment summaries and artifact paths. Missing or malformed entries remain unknown. For partial deployments, it uses the pre-deployment snapshot when available and otherwise searches the same bounded pipeline history for missing components. It stops at failed, cancelled, unreadable, or unrecognized runs. No QC application version endpoint or IIS-hosted `build.html` is read. Numbers are unavailable if no deployment is found in the recent runs, the latest deployment failed or was cancelled, its log cannot be read, or the log does not identify a component; manual deployments outside the mapped pipeline may also make the reported numbers stale. QC04 has no mapped deployment pipeline, so component build numbers are unavailable.
+For machines with `deploymentBuildTypeId`, the API reads component build numbers from the latest finished, non-personal TeamCity deployment log. On the shared configuration, TeamCity filters by `env.VENIO_TARGET` and the `Deploy` action before returning up to 20 recent runs. On dedicated pipelines, Pulseboard skips successful validation and staging runs with a recognized zero-applied summary. It recognizes `Matched Web=version/date/build, API=version/date/build, Console=version/date/build`, mapping API to OnDemand on the dashboard, and supports older deployment summaries and artifact paths. For partial deployments, it uses the pre-deployment snapshot when available and otherwise searches the same target's history for missing components. Failed, cancelled, unreadable, or unrecognized runs stop that search. Missing or malformed entries remain unknown. Deployments outside the mapped pipeline can make the reported numbers stale.
 
-For the matched format, Pulseboard derives the release branch from the version in each known component's logged artifact. For older logs without versions, it looks up the exact component build number and configuration in TeamCity and requires a unique successful match. All known releases must agree; conflicting or unrecognized versions and ambiguous lookups leave the release and comparison unavailable. The card labels the source as the deployment log or builds; neither is a live machine reading. An inventory `releaseBranch` override takes precedence. On the identified branch, the dashboard compares Console, OnDemand, and Web with the latest successful, non-personal TeamCity builds and shows mismatches as deployment updates.
+For the matched format, Pulseboard derives the installed release from the version in each known component's logged artifact. For older logs without versions, it looks up the exact component build number and configuration in TeamCity and requires a unique successful match. All known releases must agree for the card to show an inferred installed release. An inventory `releaseBranch` override takes precedence. The dashboard compares installed Console, OnDemand, and Web build numbers with the latest successful builds on the configured deployment release, or on the installed branch for a dedicated pipeline.
 
 The Test machines page does not query QC services, disk capacity, or SQL errors during refresh. Deployment verification submitted through Pulseboard still checks the login page and configured application services after a successful deployment.
 
@@ -149,6 +154,13 @@ To diagnose a database failure directly from the API host, run `npm run check:sq
 ## Deployment readiness and control
 
 The comparison is read-only during dashboard refresh. When an update is available, **Deploy latest** shows the release branch and exact installed-to-available changes, then requires browser confirmation before it queues that machine's `deploymentBuildTypeId`. Pulseboard tracks that TeamCity build until it completes. Duplicate deployment submissions for the same machine are rejected while its deployment is active. Machines without a deployment build type never expose this action.
+
+Immediate and scheduled deployments queue `VenioUS_DeployVenio_Run` with action `Deploy`, components `All`, build selection `Latest`, and an empty package override. TeamCity uses `UpgradeDatabase` to set its database option.
+
+| Target | Release | UpgradeDatabase | Release reference |
+| --- | --- | --- | --- |
+| QC01 | 11.8.5.0 | `true` | [Build 172939](https://teamcity.veniosystems.com/buildConfiguration/VenioUS_DeployVenio_Run/172939) |
+| QC03 | 11.8.4.2 | `true` | [Build 172894](https://teamcity.veniosystems.com/buildConfiguration/VenioUS_DeployVenio_Run/172894) |
 
 ### Checks after deployment
 
@@ -170,7 +182,7 @@ When a newer successful deployment of the same machine's mapped pipeline finishe
 
 Schedule state is saved atomically in `data/deployment-schedules.json` (override with `DEPLOYMENT_SCHEDULE_PATH`). Docker Compose mounts the persistent `pulseboard_data` volume at `/app/data`; retain it across deployments. Run one Pulseboard API process against this schedule file. Keep the directory private, writable by the API, and included in operational backups. The file retains active schedules and the last 100 completed schedules.
 
-If TeamCity cannot confirm submission, or the API restarts during submission, the schedule is marked **Submission needs review** and is not automatically retried. Check TeamCity for the matching deployment before choosing **Clear after checking TeamCity**. Clearing that record does not cancel a build already submitted. Changes to the configured TeamCity URL or the machine's deployment pipeline stop pending schedules for review. Temporary failures to read prerequisites leave the schedule waiting.
+If TeamCity cannot confirm submission, or the API restarts during submission, the schedule is marked **Submission needs review** and is not automatically retried. Check TeamCity for the matching deployment before choosing **Clear after checking TeamCity**. Clearing that record does not cancel a build already submitted. Recreate pending schedules when the TeamCity URL, deployment configuration, target, release, or database upgrade setting changes. This includes schedules created against the previous per-machine configurations. Temporary failures to read prerequisites leave the schedule waiting.
 
 Scheduling and cancellation use dashboard authentication and the existing request verification header. Endpoints are `GET /api/deployment-schedules?server=<name>`, `POST /api/servers/<name>/deployment-schedule` with `{ "mode": "delay", "delayMinutes": 15 }` or `{ "mode": "after_build", "afterBuildId": "123456" }`, and `POST /api/deployment-schedules/<id>/cancel`. Include `"updateJira": true` in an immediate or scheduled deployment request to opt in to Jira labels; omitted or `false` leaves Jira unchanged. No actual TeamCity build is queued while creating a schedule; submission happens in the API worker after checking the condition.
 

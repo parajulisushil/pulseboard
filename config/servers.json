@@ -6,7 +6,12 @@
     "group": "Test machines",
     "environment": "QA",
     "location": "East US",
-    "deploymentBuildTypeId": "VenioUS_DeployInQC01_NewDeploy",
+    "deploymentBuildTypeId": "VenioUS_DeployVenio_Run",
+    "deploymentParameters": {
+      "target": "QC01",
+      "release": "11.8.5.0",
+      "upgradeDatabase": true
+    },
     "services": [
       { "name": "VenioDistributedService" },
       { "name": "VenioSearchService" },
@@ -20,7 +25,6 @@
     "group": "Test machines",
     "environment": "QA",
     "location": "East US",
-    "deploymentBuildTypeId": "VenioUS_DeployInCS3_Deploy",
     "services": [
       { "name": "VenioDistributedService" },
       { "name": "VenioSearchService" },
@@ -34,7 +38,12 @@
     "group": "Test machines",
     "environment": "QA",
     "location": "East US",
-    "deploymentBuildTypeId": "VenioUS_DeployInQc03_Deploy",
+    "deploymentBuildTypeId": "VenioUS_DeployVenio_Run",
+    "deploymentParameters": {
+      "target": "QC03",
+      "release": "11.8.4.2",
+      "upgradeDatabase": true
+    },
     "services": [
       { "name": "VenioDistributedService" },
       { "name": "VenioSearchService" },

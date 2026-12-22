@@ -1,10 +1,16 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import path from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 
 const PENDING = new Set(['waiting_time', 'waiting_build', 'waiting_deployment'])
 const ACTIVE = new Set([...PENDING, 'submitting', 'queued', 'running', 'verifying', 'labeling', 'unconfirmed'])
 const STATES = new Set([...ACTIVE, 'success', 'failed', 'verification_failed', 'cancelled'])
+
+function sameDeploymentTarget(server, job) {
+  return !!server && server.deploymentBuildTypeId === job.buildTypeId
+    && server.deploymentParameters?.target === job.deploymentParameters?.target
+}
 
 export class DeploymentScheduleError extends Error {
   constructor(message, status = 503) { super(message); this.name = 'DeploymentScheduleError'; this.status = status }
@@ -110,7 +116,7 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
       if (job.status !== 'failed' || job.teamCityUrl !== teamCityUrl()) return
       try {
         const server = await getServer(job.serverName)
-        if (!server || server.deploymentBuildTypeId !== job.buildTypeId) return
+        if (!sameDeploymentTarget(server, job)) return
         const latest = await getLatestDeployment(server)
         const sameBuild = job.buildId && String(job.buildId) === String(latest?.id)
         if (latest?.successful && latest.id && (sameBuild || (Number.isFinite(Date.parse(latest.finishedAt)) && Date.parse(latest.finishedAt) > Date.parse(job.updatedAt)))) {
@@ -128,6 +134,7 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
     if (!teamCityUrl()) throw new DeploymentScheduleError('TeamCity is not configured.')
     const job = {
       id: randomUUID(), serverName: server.name, buildTypeId: server.deploymentBuildTypeId, teamCityUrl: teamCityUrl(),
+      deploymentParameters: structuredClone(server.deploymentParameters),
       mode: 'immediate', status: 'submitting', notBefore: null, afterBuildId: null, updateJira: options.updateJira === true,
       createdAt: timestamp(), updatedAt: timestamp(), actor, reason: 'Submitting the deployment to TeamCity.',
     }
@@ -167,6 +174,7 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
       }
       const job = {
         id: randomUUID(), serverName: server.name, buildTypeId: server.deploymentBuildTypeId, teamCityUrl: origin,
+        deploymentParameters: structuredClone(server.deploymentParameters),
         mode: options.mode, status: options.mode === 'delay' ? 'waiting_time' : 'waiting_build', updateJira: options.updateJira === true,
         notBefore: options.mode === 'delay' ? new Date(now() + options.delayMinutes * 60000).toISOString() : null,
         afterBuildId: prerequisite ? String(options.afterBuildId) : null,
@@ -201,7 +209,7 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
       const job = jobs.find((item) => item.id === id)
       if (!job || !canRecheck(job)) throw new DeploymentScheduleError('Checks can only be refreshed for the latest completed deployment when no deployment or checks are active for this machine.', 409)
       const server = await getServer(job.serverName)
-      if (!server || server.deploymentBuildTypeId !== job.buildTypeId || job.teamCityUrl !== teamCityUrl()) {
+      if (!sameDeploymentTarget(server, job) || job.teamCityUrl !== teamCityUrl()) {
         throw new DeploymentScheduleError('The machine or TeamCity configuration has changed. Checks could not be refreshed for this deployment.', 409)
       }
       const updated = await update(id, {
@@ -226,7 +234,7 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
       const server = await getServer(job.serverName)
       let result
       try {
-        if (!server || server.deploymentBuildTypeId !== job.buildTypeId || !labelDeployment) throw new Error('Jira labeling configuration or machine is unavailable.')
+        if (!sameDeploymentTarget(server, job) || !labelDeployment) throw new Error('Jira labeling configuration or machine is unavailable.')
         result = await labelDeployment(server, job)
       } catch (error) {
         result = { status: 'failed', reason: error instanceof Error ? error.message : 'Jira labeling failed.' }
@@ -239,7 +247,7 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
     if (job.status === 'verifying') {
       if (job.nextVerificationAt && now() < Date.parse(job.nextVerificationAt)) return
       const server = await getServer(job.serverName)
-      if (!server || server.deploymentBuildTypeId !== job.buildTypeId || !verifyDeployment) {
+      if (!sameDeploymentTarget(server, job) || !verifyDeployment) {
         await update(id, { status: 'verification_failed', reason: 'Deployment completed, but its machine configuration or verification capability is unavailable.' }); return
       }
       let verification
@@ -284,7 +292,10 @@ export function createDeploymentScheduler({ filePath, getServer, getBuild, getLa
       }
     }
     const server = await getServer(job.serverName)
-    if (!server || server.deploymentBuildTypeId !== job.buildTypeId) { await update(id, { status: 'failed', reason: 'The machine or its deployment pipeline changed. Create a new schedule.' }); return }
+    if (!sameDeploymentTarget(server, job) || !isDeepStrictEqual(server.deploymentParameters, job.deploymentParameters)) {
+      await update(id, { status: 'failed', reason: 'The machine or its deployment settings changed. Create a new schedule.' })
+      return
+    }
     let busy
     try { busy = await isDeploymentBusy(server) }
     catch (error) {

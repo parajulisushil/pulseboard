@@ -630,27 +630,55 @@ async function queueTeamCityIisRestart(server) {
 }
 
 async function queueTeamCityDeployment(server, scheduleId) {
+  const parameters = server.deploymentParameters
+  const properties = parameters ? [
+    { name: 'env.VENIO_ACTION', value: 'Deploy' },
+    { name: 'env.VENIO_TARGET', value: parameters.target },
+    { name: 'env.VENIO_COMPONENT', value: 'All' },
+    { name: 'env.VENIO_RELEASE', value: parameters.release },
+    { name: 'env.VENIO_VERSION', value: 'Latest' },
+    { name: 'env.VENIO_PACKAGE', value: '' },
+    { name: 'UpgradeDatabase', value: String(parameters.upgradeDatabase) },
+  ] : []
   const build = await queueTeamCityBuild(
     server.deploymentBuildTypeId,
-    [],
+    properties,
     `Pulseboard: deploy latest component builds to ${server.name}${scheduleId ? ` (schedule ${scheduleId})` : ''}`,
   )
   return { ...build, action: 'deploy', server: server.name }
 }
 
+async function getTeamCityDeploymentRuns(server, state) {
+  const buildTypeId = server.deploymentBuildTypeId
+  const filters = [`buildType:(id:${buildTypeId})`, `state:${state}`, 'defaultFilter:false']
+  if (server.deploymentParameters) {
+    filters.push(
+      `property:(name:env.VENIO_TARGET,value:${server.deploymentParameters.target},matchType:equals)`,
+      'property:(name:env.VENIO_ACTION,value:Deploy,matchType:equals)',
+    )
+  }
+  const finished = state === 'finished'
+  if (finished) filters.push('personal:false', 'history:false')
+  filters.push(finished ? 'count:20' : 'count:1')
+  const locator = encodeURIComponent(filters.join(','))
+  const fields = encodeURIComponent(finished ? 'count,build(id,number,status,statusText,finishDate,webUrl,canceledInfo(text))' : 'count,build(id)')
+  const data = await getTeamCityJson(`/app/rest/builds?locator=${locator}&fields=${fields}`, { operation: `Check ${state} deployments`, buildTypeId })
+  if (Array.isArray(data.build)) return data.build
+  if (data.count === 0 && data.build === undefined) return []
+  throw new Error(`TeamCity returned an invalid ${state} deployment list`)
+}
+
 async function isTeamCityDeploymentBusy(server) {
-  const tracked = deploymentActionLocks.get(serverStatusCacheKey(server.name))
+  const key = serverStatusCacheKey(server.name)
+  const tracked = deploymentActionLocks.get(key)
   if (tracked) {
     const progress = tracked.buildId ? await getTeamCityBuildProgress(tracked.buildId) : { status: 'queued' }
-    if (['queued', 'running', 'unknown'].includes(progress.status)) return true
+    const recentlySubmitted = Date.now() - tracked.startedAt < 15 * 60 * 1000
+    if (['queued', 'running'].includes(progress.status) || (progress.status === 'unknown' && recentlySubmitted)) return true
   }
-  const results = await Promise.all(['queued', 'running'].map(async (state) => {
-    const locator = encodeURIComponent(`buildType:(id:${server.deploymentBuildTypeId}),state:${state},defaultFilter:false,count:1`)
-    const data = await getTeamCityJson(`/app/rest/builds?locator=${locator}&fields=build(id)`, { operation: `Check ${state} deployments`, buildTypeId: server.deploymentBuildTypeId })
-    if (!Array.isArray(data.build)) throw new Error(`TeamCity returned an invalid ${state} deployment list`)
-    return Boolean(data.build?.length)
-  }))
-  return results.some(Boolean)
+  const results = await Promise.all(['queued', 'running'].map((state) => getTeamCityDeploymentRuns(server, state)))
+  if (tracked) deploymentActionLocks.delete(key)
+  return results.some((runs) => runs.length > 0)
 }
 
 function serviceStatusKey(serverName, serviceName) {
@@ -1033,19 +1061,10 @@ function isNonDeploymentRun(build) {
 }
 
 async function getLatestDeploymentRun(server) {
-  const buildTypeId = server.deploymentBuildTypeId
-  if (!buildTypeId || !integrationConfigured('TEAMCITY')) return undefined
+  if (!server.deploymentBuildTypeId || !integrationConfigured('TEAMCITY')) return undefined
   try {
-    const baseUrl = process.env.TEAMCITY_URL.replace(/\/$/, '')
-    const locator = encodeURIComponent(`buildType:(id:${buildTypeId}),state:finished,personal:false,history:false,defaultFilter:false,count:20`)
-    const fields = encodeURIComponent('build(id,number,status,statusText,finishDate,webUrl,buildTypeId,canceledInfo(text))')
-    const response = await fetch(`${baseUrl}/app/rest/builds?locator=${locator}&fields=${fields}`, {
-      headers: { Accept: 'application/json', Authorization: `Bearer ${process.env.TEAMCITY_TOKEN}` },
-      signal: AbortSignal.timeout(10000),
-    })
-    if (!response.ok) return undefined
-    const data = await response.json()
-    const build = data.build?.find((run) => !isNonDeploymentRun(run))
+    const runs = await getTeamCityDeploymentRuns(server, 'finished')
+    const build = runs.find((run) => !isNonDeploymentRun(run))
     if (!build) return undefined
     return { id: build.id, number: build.number, finishedAt: normalizeTeamCityDate(build.finishDate), webUrl: build.webUrl, successful: build.status === 'SUCCESS' && !build.canceledInfo }
   } catch {
@@ -1103,6 +1122,13 @@ function validateInventory(inventory) {
     }
     if (server.remoteHost && !/^[A-Za-z0-9][A-Za-z0-9.-]{0,254}$/.test(server.remoteHost)) throw new Error(`${server.name} remoteHost contains unsupported characters`)
     if (server.deploymentBuildTypeId && !/^[A-Za-z0-9_.-]{1,256}$/.test(server.deploymentBuildTypeId)) throw new Error(`${server.name} deploymentBuildTypeId contains unsupported characters`)
+    if (server.deploymentParameters !== undefined || server.deploymentBuildTypeId === 'VenioUS_DeployVenio_Run') {
+      const parameters = server.deploymentParameters
+      if (!server.deploymentBuildTypeId || !parameters || typeof parameters !== 'object' || Array.isArray(parameters)) throw new Error(`${server.name} requires a deploymentBuildTypeId and deploymentParameters object`)
+      if (typeof parameters.target !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(parameters.target)) throw new Error(`${server.name} has an invalid deployment target`)
+      if (typeof parameters.release !== 'string' || !/^\d+\.\d+\.\d+\.\d+$/.test(parameters.release)) throw new Error(`${server.name} deployment release must use the form 11.8.5.0`)
+      if (typeof parameters.upgradeDatabase !== 'boolean') throw new Error(`${server.name} upgradeDatabase must be a boolean`)
+    }
     if (server.releaseBranch && !/^v\d+\.\d+\.\d+\.\d+$/.test(server.releaseBranch)) throw new Error(`${server.name} releaseBranch must use the form v11.8.5.0`)
     if (server.loginUrl !== undefined) {
       requireString(server.loginUrl, `${server.name} loginUrl`)
@@ -1263,19 +1289,11 @@ async function getDeployedBuilds(server, latestRun) {
   const result = () => Object.keys(builds).length ? { builds, branches } : undefined
   if (latest.completeSnapshot || !(latest.canTrace || latest.canReconstruct) || !missing().length) return result()
 
-  // Walk only a bounded history from this same mapped pipeline. A failed,
+  // Walk only a bounded history for this deployment target. A failed,
   // unreadable, or unrecognized run is a barrier: it could have changed a
   // component, so older output cannot reliably describe the current state.
   try {
-    const baseUrl = process.env.TEAMCITY_URL.replace(/\/$/, '')
-    const locator = encodeURIComponent(`buildType:(id:${server.deploymentBuildTypeId}),state:finished,personal:false,history:false,defaultFilter:false,count:20`)
-    const fields = encodeURIComponent('build(id,status,statusText,canceledInfo(text))')
-    const response = await fetch(`${baseUrl}/app/rest/builds?locator=${locator}&fields=${fields}`, {
-      headers: { Accept: 'application/json', Authorization: `Bearer ${process.env.TEAMCITY_TOKEN}` },
-      signal: AbortSignal.timeout(10000),
-    })
-    if (!response.ok) return result()
-    const runs = ((await response.json()).build || []).filter((run) => !isNonDeploymentRun(run))
+    const runs = (await getTeamCityDeploymentRuns(server, 'finished')).filter((run) => !isNonDeploymentRun(run))
     if (String(runs[0]?.id) !== String(latestRun.id)) return result()
     const deadline = Date.now() + 20000
     for (const run of runs.slice(1)) {
@@ -1324,7 +1342,7 @@ function latestComponentsForBranch(cache, branch) {
   return cache.get(branch)
 }
 
-function deploymentStatusForServer(server, deployedBuilds, releaseVersion, releaseBranch, latestComponents, latestRun) {
+function deploymentStatusForServer(server, deployedBuilds, releaseBranch, latestComponents, latestRun) {
   if (!server.deploymentBuildTypeId) return undefined
   const comparison = compareDeploymentBuilds(deployedBuilds, latestComponents?.builds)
   const baseUrl = configuredValue('TEAMCITY_URL')?.replace(/\/$/, '')
@@ -1337,13 +1355,27 @@ function deploymentStatusForServer(server, deployedBuilds, releaseVersion, relea
     ...latestRun,
     buildTypeId: server.deploymentBuildTypeId,
     ...(baseUrl ? { buildTypeUrl: `${baseUrl}/buildConfiguration/${encodeURIComponent(server.deploymentBuildTypeId)}?branch=&buildTypeTab=overview` } : {}),
-    ...(releaseVersion ? { releaseVersion } : {}),
-    ...(releaseBranch ? { branch: releaseBranch } : {}),
+    ...(releaseBranch ? { branch: releaseBranch, releaseVersion: releaseBranch.slice(1) } : {}),
     availableBuilds: latestComponents?.builds || {},
     ...comparison,
     canDeploy: comparison.status === 'available' && integrationConfigured('TEAMCITY'),
     canSchedule: integrationConfigured('TEAMCITY'),
     ...(reason ? { reason } : {}),
+  }
+}
+
+async function readServerDeployment(server, latestComponentsByBranch) {
+  const latestRun = await getLatestDeploymentRun(server)
+  const deployed = await getDeployedBuilds(server, latestRun)
+  const inferred = server.releaseBranch ? undefined : await branchFromDeployedBuilds(deployed?.builds, deployed?.branches)
+  const installedBranch = server.releaseBranch || inferred?.branch
+  const targetBranch = server.deploymentParameters ? `v${server.deploymentParameters.release}` : installedBranch
+  const latestComponents = server.deploymentBuildTypeId ? await latestComponentsForBranch(latestComponentsByBranch, targetBranch) : undefined
+  const deployment = deploymentStatusForServer(server, deployed?.builds, targetBranch, latestComponents, latestRun)
+  return {
+    ...(installedBranch ? { releaseVersion: installedBranch.slice(1), releaseSource: server.releaseBranch ? 'configured' : inferred.source } : {}),
+    ...(deployed?.builds ? { deployedBuilds: deployed.builds } : {}),
+    ...(deployment ? { deployment } : {}),
   }
 }
 
@@ -1360,25 +1392,11 @@ function offlineServerStatus(server) {
 
 async function getServerStatus(server, teamCityStatusSource, latestComponentsByBranch, teamCityAgentSource, reachableOverride) {
   if (server.group === 'Test machines') {
-    const latestRun = await getLatestDeploymentRun(server)
-    const deployed = await getDeployedBuilds(server, latestRun)
-    const deployedBuilds = deployed?.builds
-    const inferredBranch = server.releaseBranch ? undefined : await branchFromDeployedBuilds(deployedBuilds, deployed?.branches)
-    const releaseBranch = server.releaseBranch || inferredBranch?.branch
-    const releaseSource = server.releaseBranch ? 'configured' : inferredBranch?.source
-    const releaseVersion = releaseBranch?.replace(/^v/i, '')
-    const latestComponents = server.deploymentBuildTypeId
-      ? await latestComponentsForBranch(latestComponentsByBranch, releaseBranch)
-      : undefined
-    const deployment = deploymentStatusForServer(server, deployedBuilds, releaseVersion, releaseBranch, latestComponents, latestRun)
     return {
       ...server,
       status: 'unknown',
       ...(server.services ? { services: server.services.map((service) => ({ ...service, status: 'unknown' })) } : {}),
-      ...(releaseVersion ? { releaseVersion } : {}),
-      ...(releaseSource ? { releaseSource } : {}),
-      ...(deployedBuilds ? { deployedBuilds } : {}),
-      ...(deployment ? { deployment } : {}),
+      ...await readServerDeployment(server, latestComponentsByBranch),
     }
   }
   if (server.teamCityAgent) {
@@ -1392,27 +1410,14 @@ async function getServerStatus(server, teamCityStatusSource, latestComponentsByB
 
   if (!server.services) return { ...server, status: 'online' }
 
-  const [latestRun, teamCityStatus, recentDatabaseError] = await Promise.all([
-    getLatestDeploymentRun(server),
+  const [deployment, teamCityStatus, recentDatabaseError] = await Promise.all([
+    readServerDeployment(server, latestComponentsByBranch),
     teamCityStatusSource,
     server.group === 'Test machines' && sqlErrorChecksEnabled() ? readRecentSqlError(server) : undefined,
   ])
-  const deployed = await getDeployedBuilds(server, latestRun)
-  const deployedBuilds = deployed?.builds
-  const inferredBranch = server.releaseBranch ? undefined : await branchFromDeployedBuilds(deployedBuilds, deployed?.branches)
-  const releaseBranch = server.releaseBranch || inferredBranch?.branch
-  const releaseSource = server.releaseBranch ? 'configured' : inferredBranch?.source
-  const releaseVersion = releaseBranch?.replace(/^v/i, '')
-  const latestComponents = server.deploymentBuildTypeId
-    ? await latestComponentsForBranch(latestComponentsByBranch, releaseBranch)
-    : undefined
-  const deployment = deploymentStatusForServer(server, deployedBuilds, releaseVersion, releaseBranch, latestComponents, latestRun)
   const serverWithData = {
     ...server,
-    ...(releaseVersion ? { releaseVersion } : {}),
-    ...(releaseSource ? { releaseSource } : {}),
-    ...(deployedBuilds ? { deployedBuilds } : {}),
-    ...(deployment ? { deployment } : {}),
+    ...deployment,
     ...(recentDatabaseError ? { recentDatabaseError } : {}),
   }
   const diskVolumes = teamCityStatus?.disks.get(serverStatusCacheKey(server.name)) || []
@@ -1819,16 +1824,13 @@ const api = createServer(async (request, response) => {
 
       return await deploymentScheduler.guardImmediate(server.name, async () => {
       const actionKey = serverStatusCacheKey(server.name)
-      const activeDeployment = deploymentActionLocks.get(actionKey)
-      if (activeDeployment) {
-        const progress = activeDeployment.buildId
-          ? await getTeamCityBuildProgress(activeDeployment.buildId)
-          : { status: 'queued' }
-        const recentlySubmitted = Date.now() - activeDeployment.startedAt < 15 * 60 * 1000
-        if (['queued', 'running'].includes(progress.status) || (progress.status === 'unknown' && recentlySubmitted)) {
+      if (!integrationConfigured('TEAMCITY')) return send(response, 503, { error: 'TeamCity is not configured' })
+      try {
+        if (await isTeamCityDeploymentBusy(server)) {
           return send(response, 409, { error: `A deployment for ${server.name} is already in progress` }, { 'Retry-After': '15' })
         }
-        deploymentActionLocks.delete(actionKey)
+      } catch {
+        return send(response, 503, { error: `Unable to check TeamCity for active deployments to ${server.name}` })
       }
 
       const trackedJob = await deploymentScheduler.beginImmediate(server, configuredValue('DASHBOARD_USERNAME') || 'development', deploymentOptions)

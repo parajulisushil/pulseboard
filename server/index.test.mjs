@@ -402,7 +402,10 @@ test('reconstructs missing components from earlier runs and stops at uncertain h
     if (savedToken === undefined) delete process.env.TEAMCITY_TOKEN
     else process.env.TEAMCITY_TOKEN = savedToken
   })
-  const server = { name: 'QC-Test', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment', releaseBranch: 'v11.8.4.2' }
+  const server = {
+    name: 'QC-Test', ip: '192.0.2.10', group: 'Test machines', services: [], deploymentBuildTypeId: 'Mapped_Deployment',
+    deploymentParameters: { target: 'QC03', release: '11.8.4.2', upgradeDatabase: true },
+  }
   const state = { disks: new Map(), services: new Map() }
   const log = (summary, selected) => `Latest available builds:\n${summary}\nSuccessfully deployed: ${selected}`
   const logs = {
@@ -417,6 +420,10 @@ test('reconstructs missing components from earlier runs and stops at uncertain h
     if (url.includes('/app/rest/builds?')) {
       const locator = new URL(url).searchParams.get('locator')
       if (!locator.includes('Mapped_Deployment')) return Response.json({ build: [] })
+      if (!locator.includes('property:(name:env.VENIO_TARGET,value:QC03,matchType:equals)') ||
+          !locator.includes('property:(name:env.VENIO_ACTION,value:Deploy,matchType:equals)')) {
+        return Response.json({ build: [{ id: 4, status: 'FAILURE', statusText: 'Deploy QC01 failed' }] })
+      }
       return Response.json({ build: locator.includes('count:20')
         ? [{ id: 3, status: 'SUCCESS' }, { id: 2, status: previousStatus }]
         : [{ id: 3, number: '3', status: 'SUCCESS' }] })
@@ -440,6 +447,9 @@ test('reconstructs missing components from earlier runs and stops at uncertain h
   logs[3] = 'Matched Web=11.8.5.0/20261218/6243, API=invalid, Console=11.8.5.0/20261215/4457'
   result = await getServerStatus(server, state, new Map(), undefined, true)
   assert.deepEqual(result.deployedBuilds, { Web: '6243', Console: '4457' })
+  assert.equal(result.releaseVersion, '11.8.5.0')
+  assert.equal(result.deployment.branch, 'v11.8.4.2')
+  assert.ok(calls.some((url) => new URL(url).searchParams.get('locator')?.includes('branch:v11.8.4.2')))
   assert.ok(calls.every((url) => !url.includes('id:2/log')))
 })
 
@@ -567,9 +577,9 @@ test('validates the configured inventory and rejects duplicate names', async () 
   const inventory = await readInventory()
   assert.equal(inventory.length, 6)
   const byName = Object.fromEntries(inventory.map((server) => [server.name, server]))
-  assert.equal(byName['Dev-QC01'].deploymentBuildTypeId, 'VenioUS_DeployInQC01_NewDeploy')
-  assert.equal(byName['Dev-QC02'].deploymentBuildTypeId, 'VenioUS_DeployInCS3_Deploy')
-  assert.equal(byName['Dev-QC03'].deploymentBuildTypeId, 'VenioUS_DeployInQc03_Deploy')
+  assert.equal(byName['Dev-QC01'].deploymentBuildTypeId, 'VenioUS_DeployVenio_Run')
+  assert.equal(byName['Dev-QC02'].deploymentBuildTypeId, undefined)
+  assert.equal(byName['Dev-QC03'].deploymentBuildTypeId, 'VenioUS_DeployVenio_Run')
   assert.equal(byName['Dev-QC04'].deploymentBuildTypeId, undefined)
   assert.equal(byName['TeamCity Agent'].teamCityAgent, true)
   assert.throws(() => validateInventory([
@@ -579,6 +589,11 @@ test('validates the configured inventory and rejects duplicate names', async () 
   assert.throws(() => validateInventory([
     { name: 'machine', ip: '127.0.0.1', group: 'Test machines', environment: 'test', location: 'local', releaseBranch: '11.8.5' },
   ]), /releaseBranch must use the form/)
+  const qc01 = byName['Dev-QC01']
+  assert.throws(() => validateInventory([{ ...qc01, deploymentParameters: undefined }]), /deploymentParameters/)
+  for (const invalid of [{ target: '' }, { target: 'QC01,QC03' }, { release: 'Latest' }, { upgradeDatabase: 'false' }]) {
+    assert.throws(() => validateInventory([{ ...qc01, deploymentParameters: { ...qc01.deploymentParameters, ...invalid } }]))
+  }
 })
 
 test('fails closed when production authentication is disabled', () => {

@@ -14,7 +14,7 @@ type Schedule = {
 }
 type Build = { buildId: number; buildNumber?: string; buildName?: string; branch?: string; status: string; reason?: string; webUrl?: string }
 type Props = {
-  serverName: string; canDeploy: boolean; deploying: boolean
+  serverName: string; confirmationDetails: string; canDeploy: boolean; deploying: boolean
   latestFailure?: { id?: number; finishedAt?: string }
   onDeploy: (updateJira: boolean, retry: boolean) => Promise<boolean>; onComplete: (name: string) => Promise<void>
   builds?: { id?: number; number?: string; component?: string }[]
@@ -27,7 +27,7 @@ const statusLabels: Record<string, string> = {
   success: 'Deployment completed', failed: 'Deployment stopped', cancelled: 'Schedule cancelled', unconfirmed: 'Submission needs review',
 }
 
-export default function DeploymentControls({ serverName, canDeploy, deploying, latestFailure, onDeploy, onComplete, builds = [] }: Props) {
+export default function DeploymentControls({ serverName, confirmationDetails, canDeploy, deploying, latestFailure, onDeploy, onComplete, builds = [] }: Props) {
   const [schedules, setSchedules] = useState<Schedule[]>([])
   const [loaded, setLoaded] = useState(false)
   const [loadError, setLoadError] = useState('')
@@ -104,7 +104,7 @@ export default function DeploymentControls({ serverName, canDeploy, deploying, l
     const delay = Number(minutes)
     if (mode === 'delay' && (!Number.isInteger(delay) || delay < 1 || delay > 1440)) { setActionError('Choose a delay between 1 and 1440 whole minutes.'); return }
     const timing = mode === 'delay' ? `in ${delay} minutes` : `after TeamCity build ${buildId}${preview?.buildName ? ` (${preview.buildName})` : ''} succeeds`
-    if (!window.confirm(`Schedule deployment to ${serverName} ${timing}?\n\nThis will run the machine’s existing deployment pipeline with its latest artifacts and may log off active users.${updateJira ? '\n\nJira tickets will be labeled after a successful deployment.' : ''}`)) return
+    if (!window.confirm(`Schedule deployment to ${serverName} ${timing}?\n\n${confirmationDetails}${updateJira ? '\n\nJira tickets will be labeled after a successful deployment.' : ''}`)) return
     actions.current = true; setPending(true); setActionError('')
     refreshController.current?.abort(); refreshController.current = null
     try {
