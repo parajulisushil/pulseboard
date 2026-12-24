@@ -147,6 +147,8 @@ For machines with `deploymentBuildTypeId`, the API reads component build numbers
 
 For the matched format, Pulseboard derives the installed release from the version in each known component's logged artifact. For older logs without versions, it looks up the exact component build number and configuration in TeamCity and requires a unique successful match. All known releases must agree for the card to show an inferred installed release. An inventory `releaseBranch` override takes precedence. The dashboard compares installed Console, OnDemand, and Web build numbers with the latest successful builds on the configured deployment release, or on the installed branch for a dedicated pipeline.
 
+The component card links to the TeamCity run that supplied its build numbers and includes Venio-Next when the deployment reports it. After a failed or cancelled attempt, the card shows the last successful deployment for that machine. The comparison stays unknown until a successful deployment confirms the installed versions.
+
 The Test machines page does not query QC services, disk capacity, or SQL errors during refresh. Deployment verification submitted through Pulseboard still checks the login page and configured application services after a successful deployment.
 
 To diagnose a database failure directly from the API host, run `npm run check:sql -- Dev-QC03` (or another inventory test-server name). The command reads `.env`, tests the configured TCP port, connects to PCD, runs the same fixed query, and prints the SQL error code, number, state, and a targeted hint. It never prints `SQL_PASSWORD`.
@@ -155,12 +157,12 @@ To diagnose a database failure directly from the API host, run `npm run check:sq
 
 The comparison is read-only during dashboard refresh. When an update is available, **Deploy latest** shows the release branch and exact installed-to-available changes, then requires browser confirmation before it queues that machine's `deploymentBuildTypeId`. Pulseboard tracks that TeamCity build until it completes. Duplicate deployment submissions for the same machine are rejected while its deployment is active. Machines without a deployment build type never expose this action.
 
-Immediate and scheduled deployments queue `VenioUS_DeployVenio_Run` with action `Deploy`, components `All`, build selection `Latest`, and an empty package override. TeamCity uses `UpgradeDatabase` to set its database option.
+Immediate and scheduled deployments queue `VenioUS_DeployVenio_Run` with action `Deploy`, components `All`, build selection `Latest`, and an empty package override. TeamCity passes `UpgradeDatabase` to the runner as `env.VENIO_DATABASE`. QC01 requests backup, verification and upgrade. The runner can skip baseline SQL when the release and SQL payload already match. QC03 skips SQL.
 
 | Target | Release | UpgradeDatabase | Release reference |
 | --- | --- | --- | --- |
-| QC01 | 11.8.5.0 | `true` | [Build 172939](https://teamcity.veniosystems.com/buildConfiguration/VenioUS_DeployVenio_Run/172939) |
-| QC03 | 11.8.4.2 | `true` | [Build 172894](https://teamcity.veniosystems.com/buildConfiguration/VenioUS_DeployVenio_Run/172894) |
+| QC01 | 11.8.5.0 | `true` | [Build 172896](https://teamcity.veniosystems.com/buildConfiguration/VenioUS_DeployVenio_Run/172896) |
+| QC03 | 11.8.4.2 | `false` | [Build 172894](https://teamcity.veniosystems.com/buildConfiguration/VenioUS_DeployVenio_Run/172894) |
 
 ### Checks after deployment
 

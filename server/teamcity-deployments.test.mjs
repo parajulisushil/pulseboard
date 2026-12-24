@@ -76,7 +76,7 @@ test('immediate and scheduled deployments queue the configured settings and wait
     assert.deepEqual(payload.buildType, { id: 'VenioUS_DeployVenio_Run' })
     assert.deepEqual(Object.fromEntries(payload.properties.property.map(({ name, value }) => [name, value])), {
       'env.VENIO_ACTION': 'Deploy', 'env.VENIO_TARGET': target, 'env.VENIO_COMPONENT': 'All',
-      'env.VENIO_RELEASE': release, 'env.VENIO_VERSION': 'Latest', 'env.VENIO_PACKAGE': '', UpgradeDatabase: 'true',
+      'env.VENIO_RELEASE': release, 'env.VENIO_VERSION': 'Latest', 'env.VENIO_PACKAGE': '', UpgradeDatabase: target === 'QC01' ? 'true' : 'false',
     })
   }
   assert.ok(requests[1].comment.text.includes(job.id))

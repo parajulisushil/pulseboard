@@ -61,7 +61,7 @@ const deploymentScheduler = createDeploymentScheduler({
   filePath: () => path.resolve(projectRoot, process.env.DEPLOYMENT_SCHEDULE_PATH || 'data/deployment-schedules.json'),
   getServer: async (name) => (await readInventory()).find((server) => server.name === name),
   getBuild: getTeamCityBuildProgress,
-  getLatestDeployment: getLatestDeploymentRun,
+  getLatestDeployment: async (server) => (await getFinishedDeploymentRuns(server))[0],
   labelDeployment: createDeploymentJiraLabeler({ getTeamCityJson, getTeamCityBuildLog, parseDeploymentBuildLogDetails, teamCityComponentBuildTypes }),
   isDeploymentBusy: isTeamCityDeploymentBusy,
   queueDeployment: async (server, schedule) => {
@@ -648,7 +648,7 @@ async function queueTeamCityDeployment(server, scheduleId) {
   return { ...build, action: 'deploy', server: server.name }
 }
 
-async function getTeamCityDeploymentRuns(server, state) {
+async function getTeamCityDeploymentRuns(server, state, successfulOnly = false) {
   const buildTypeId = server.deploymentBuildTypeId
   const filters = [`buildType:(id:${buildTypeId})`, `state:${state}`, 'defaultFilter:false']
   if (server.deploymentParameters) {
@@ -659,6 +659,7 @@ async function getTeamCityDeploymentRuns(server, state) {
   }
   const finished = state === 'finished'
   if (finished) filters.push('personal:false', 'history:false')
+  if (successfulOnly) filters.push('status:SUCCESS', 'canceled:false')
   filters.push(finished ? 'count:20' : 'count:1')
   const locator = encodeURIComponent(filters.join(','))
   const fields = encodeURIComponent(finished ? 'count,build(id,number,status,statusText,finishDate,webUrl,canceledInfo(text))' : 'count,build(id)')
@@ -1060,15 +1061,16 @@ function isNonDeploymentRun(build) {
     /^(?:Validate|Stage)\s+\S+\s+\d+\s+verified\s+0\s+applied\b/i.test(String(build.statusText || '').trim())
 }
 
-async function getLatestDeploymentRun(server) {
-  if (!server.deploymentBuildTypeId || !integrationConfigured('TEAMCITY')) return undefined
+async function getFinishedDeploymentRuns(server, successfulOnly = false) {
+  if (!server.deploymentBuildTypeId || !integrationConfigured('TEAMCITY')) return []
   try {
-    const runs = await getTeamCityDeploymentRuns(server, 'finished')
-    const build = runs.find((run) => !isNonDeploymentRun(run))
-    if (!build) return undefined
-    return { id: build.id, number: build.number, finishedAt: normalizeTeamCityDate(build.finishDate), webUrl: build.webUrl, successful: build.status === 'SUCCESS' && !build.canceledInfo }
+    const runs = await getTeamCityDeploymentRuns(server, 'finished', successfulOnly)
+    return runs.filter((run) => !isNonDeploymentRun(run)).map((build) => ({
+      id: build.id, number: build.number, finishedAt: normalizeTeamCityDate(build.finishDate),
+      webUrl: build.webUrl, successful: build.status === 'SUCCESS' && !build.canceledInfo,
+    }))
   } catch {
-    return undefined
+    return []
   }
 }
 
@@ -1203,15 +1205,15 @@ function parseDeploymentBuildLogDetails(log) {
   let structured = false
   for (const line of lines) {
     const matchedLine = line.match(/^Matched\s+(.+)$/i)
-    if (matchedLine && /(?:^|,)\s*(?:Web|API|Console)\s*=/i.test(matchedLine[1])) {
+    if (matchedLine && /(?:^|,)\s*(?:Web|API|Console|Next)\s*=/i.test(matchedLine[1])) {
       matched = {}
       matchedBranches = {}
       matchedInvalid = new Set()
       const seen = new Set()
       for (const item of matchedLine[1].split(',')) {
-        const named = item.trim().match(/^(Web|API|Console)\s*=\s*(.*?)\s*$/i)
+        const named = item.trim().match(/^(Web|API|Console|Next)\s*=\s*(.*?)\s*$/i)
         if (!named) continue
-        const component = canonicalDeploymentComponent(named[1])
+        const component = named[1].toLowerCase() === 'next' ? 'Venio-Next' : canonicalDeploymentComponent(named[1])
         if (seen.has(component)) {
           matchedInvalid.add(component)
           delete matched[component]
@@ -1219,7 +1221,9 @@ function parseDeploymentBuildLogDetails(log) {
           continue
         }
         seen.add(component)
-        const entry = named[2].match(/^(v?\d+(?:\.\d+)+)\/\d{8}\/(\d+)$/i)
+        const entry = component === 'Venio-Next'
+          ? named[2].match(/^(v?\d+(?:\.\d+)+)\/(\d+)$/i)
+          : named[2].match(/^(v?\d+(?:\.\d+)+)\/\d{8}\/(\d+)$/i)
         if (!entry) { matchedInvalid.add(component); continue }
         matched[component] = entry[2]
         matchedBranches[component] = normalizeTeamCityBranch(entry[1]) || null
@@ -1278,7 +1282,8 @@ function canonicalDeploymentComponent(value) {
   return { console: 'Console', ondemand: 'OnDemand', api: 'OnDemand', web: 'Web' }[String(value).toLowerCase()]
 }
 
-async function getDeployedBuilds(server, latestRun) {
+async function getDeployedBuilds(runs) {
+  const latestRun = runs[0]
   if (!latestRun?.id || !latestRun.successful) return undefined
   const latest = parseDeploymentBuildLogDetails(await getTeamCityBuildLog(latestRun.id))
   if (!latest || latest.nonDeployment) return undefined
@@ -1293,11 +1298,9 @@ async function getDeployedBuilds(server, latestRun) {
   // unreadable, or unrecognized run is a barrier: it could have changed a
   // component, so older output cannot reliably describe the current state.
   try {
-    const runs = (await getTeamCityDeploymentRuns(server, 'finished')).filter((run) => !isNonDeploymentRun(run))
-    if (String(runs[0]?.id) !== String(latestRun.id)) return result()
     const deadline = Date.now() + 20000
     for (const run of runs.slice(1)) {
-      if (Date.now() >= deadline || !missing().length || run.status !== 'SUCCESS' || run.canceledInfo || !run.id) break
+      if (Date.now() >= deadline || !missing().length || !run.successful || !run.id) break
       const result = parseDeploymentBuildLogDetails(await getTeamCityBuildLog(run.id))
       if (!result) break
       if (result.nonDeployment) continue
@@ -1365,16 +1368,27 @@ function deploymentStatusForServer(server, deployedBuilds, releaseBranch, latest
 }
 
 async function readServerDeployment(server, latestComponentsByBranch) {
-  const latestRun = await getLatestDeploymentRun(server)
-  const deployed = await getDeployedBuilds(server, latestRun)
-  const inferred = server.releaseBranch ? undefined : await branchFromDeployedBuilds(deployed?.builds, deployed?.branches)
-  const installedBranch = server.releaseBranch || inferred?.branch
+  const runs = await getFinishedDeploymentRuns(server)
+  const latestRun = runs[0]
+  const successIndex = runs.findIndex((run) => run.successful)
+  let history = successIndex < 0 ? [] : runs.slice(successIndex)
+  if (!history.length && runs.length === 20 && server.deploymentParameters) {
+    // A success-only query omits intervening failures. Only its first run can supply evidence.
+    history = (await getFinishedDeploymentRuns(server, true)).slice(0, 1)
+  }
+  const snapshot = await getDeployedBuilds(history)
+  const deployed = latestRun?.successful ? snapshot : undefined
+  const inferred = server.releaseBranch && deployed ? undefined : await branchFromDeployedBuilds(snapshot?.builds, snapshot?.branches)
+  const installedBranch = server.releaseBranch || (deployed && inferred?.branch)
   const targetBranch = server.deploymentParameters ? `v${server.deploymentParameters.release}` : installedBranch
   const latestComponents = server.deploymentBuildTypeId ? await latestComponentsForBranch(latestComponentsByBranch, targetBranch) : undefined
   const deployment = deploymentStatusForServer(server, deployed?.builds, targetBranch, latestComponents, latestRun)
   return {
     ...(installedBranch ? { releaseVersion: installedBranch.slice(1), releaseSource: server.releaseBranch ? 'configured' : inferred.source } : {}),
     ...(deployed?.builds ? { deployedBuilds: deployed.builds } : {}),
+    ...(snapshot && !latestRun?.successful ? {
+      lastSuccessfulDeployment: { ...history[0], builds: snapshot.builds, releaseVersion: inferred?.branch.slice(1) },
+    } : {}),
     ...(deployment ? { deployment } : {}),
   }
 }

@@ -67,6 +67,7 @@ type Server = {
   releaseSource?: 'configured' | 'teamcity' | 'deployment-log'
   deploymentParameters?: { target: string; release: string; upgradeDatabase: boolean }
   deployedBuilds?: Record<string, string>
+  lastSuccessfulDeployment?: { id: number; number?: string; webUrl?: string; finishedAt?: string; releaseVersion?: string; builds: Record<string, string> }
   deployment?: Deployment
   services?: Service[]
   diskSpace?: DiskSpace
@@ -989,6 +990,13 @@ function App() {
           <section className="server-list" aria-live="polite">
             {loading && !testMachines.length ? <div className="loading-state">Checking deployment versions...</div> : visibleServers.map((server) => {
               const isRefreshing = refreshingServers.includes(server.name)
+              const historical = server.lastSuccessfulDeployment
+              const versionRun = historical || server.deployment
+              const versionBuilds = historical?.builds || server.deployedBuilds
+              const release = historical ? historical.releaseVersion : server.releaseVersion
+              const releaseSource = historical ? undefined : server.releaseSource
+              const components = ['Web', 'OnDemand', 'Console']
+              if (versionBuilds?.['Venio-Next']) components.push('Venio-Next')
               return (
                 <article className="server-card" key={server.name}>
                   <div className="server-main">
@@ -997,10 +1005,17 @@ function App() {
                     <button type="button" className="server-refresh-button" disabled={isRefreshing} onClick={() => void refreshServer(server.name)} title={`Refresh ${server.name} deployment version`} aria-label={`Refresh ${server.name} deployment version`}><span>↻</span>{isRefreshing ? 'Checking...' : 'Refresh'}</button>
                   </div>
                   {server.group === 'Test machines' && <section className="server-version-panel" aria-label={`${server.name} deployed version`}>
-                    <div className="server-version-heading"><span>Deployed version</span><small>{server.deployment?.successful === false ? 'Latest deployment failed · ' : ''}{deploymentTimeLabel(server.deployment?.finishedAt)}</small></div>
+                    <div className="server-version-heading">
+                      <span>{historical ? 'Last successful deployment' : 'Deployed version'}</span>
+                      <small>
+                        {server.deployment?.successful === false && !historical && 'Latest deployment failed · '}
+                        {versionRun?.webUrl && <><a href={versionRun.webUrl} target="_blank" rel="noopener noreferrer">Run #{versionRun.number || versionRun.id}</a> · </>}
+                        {deploymentTimeLabel(versionRun?.finishedAt)}
+                      </small>
+                    </div>
                     <div className="server-version-grid">
-                      <div className="server-release-version"><small>{server.releaseSource === 'deployment-log' ? 'Release · from deployment log' : server.releaseSource === 'teamcity' ? 'Release · from builds' : server.releaseSource === 'configured' ? 'Release · configured' : 'Release'}</small><strong>{server.releaseVersion || 'Unavailable'}</strong></div>
-                      {['Web', 'OnDemand', 'Console'].map((name) => <div className={`server-component-version${server.deployedBuilds?.[name] ? '' : ' unavailable'}`} key={name}><small>{name}</small><strong>{server.deployedBuilds?.[name] || 'Unavailable'}</strong></div>)}
+                      <div className="server-release-version"><small>{releaseSource === 'deployment-log' ? 'Release · from deployment log' : releaseSource === 'teamcity' ? 'Release · from builds' : releaseSource === 'configured' ? 'Release · configured' : 'Release'}</small><strong>{release || 'Unavailable'}</strong></div>
+                      {components.map((name) => <div className={`server-component-version${versionBuilds?.[name] ? '' : ' unavailable'}`} key={name}><small>{name}</small><strong>{versionBuilds?.[name] || 'Unavailable'}</strong></div>)}
                     </div>
                   </section>}
                   {server.deployment ? (

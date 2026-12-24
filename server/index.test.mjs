@@ -138,7 +138,8 @@ test('reads matched deployment artifacts and maps API to OnDemand', () => {
   assert.deepEqual(parseDeploymentBuildLog('Currently deployed builds:\nWeb : 6000\nMatched Web=bad, API=11.8.5.0/20261218/5172'), { OnDemand: '5172' })
   assert.deepEqual(parseDeploymentBuildLog('Matched Web=11.8.5.0/20261218/6243, Web=11.8.5.0/20261218/6244, API=11.8.5.0/20261218/5172'), { OnDemand: '5172' })
   assert.deepEqual(parseDeploymentBuildLog('Matched Web=11.8.5.0/20261218/6243, Web=bad, API=11.8.5.0/20261218/5172'), { OnDemand: '5172' })
-  assert.deepEqual(parseDeploymentBuildLog('Matched Next=11.8.4.2/36420, API=11.8.4.2/20261218/5173'), { OnDemand: '5173' })
+  assert.deepEqual(parseDeploymentBuildLog('Matched Next=11.8.4.2/36420, API=11.8.4.2/20261218/5173'), { 'Venio-Next': '36420', OnDemand: '5173' })
+  assert.deepEqual(parseDeploymentBuildLog('Matched Next=11.8.4.2/36420'), { 'Venio-Next': '36420' })
   assert.equal(parseDeploymentBuildLog('Matched API=11.8.4.2/20261218/5173, Next=11.8.4.2/36420\nValidate QC03 2 verified 0 applied. Changed files in full comparison: 0'), undefined)
   assert.equal(parseDeploymentBuildLog('Matched Web=11.8.5.0/20261218/6243-extra'), undefined)
 })
@@ -316,8 +317,13 @@ test('uses the matched release from the latest deployment, skipping validation a
   result = await getServerStatus(server, state, new Map(), undefined, true)
   assert.equal(result.deployment.id, 172806)
   assert.equal(result.deployedBuilds, undefined)
+  assert.equal(result.releaseVersion, undefined)
+  assert.equal(result.deployment.canDeploy, false)
+  assert.equal(result.lastSuccessfulDeployment.id, deployment.id)
+  assert.equal(result.lastSuccessfulDeployment.releaseVersion, '11.8.4.2')
+  assert.deepEqual(result.lastSuccessfulDeployment.builds, { Web: '6244', OnDemand: '5173', Console: '4455' })
   assert.match(result.deployment.reason, /did not succeed/)
-  assert.ok(requests.every((url) => !url.includes('/log')))
+  assert.ok(requests.every((url) => !url.includes('/id:172806/log') && !url.includes('/id:172805/log')))
 
   runs = [validation, validation2, stage]
   result = await getServerStatus(server, state, new Map(), undefined, true)
@@ -366,7 +372,7 @@ test('reconstructs partial matched deployments across validation runs without cr
     throw new Error('Unexpected TeamCity request')
   }
   let result = await getServerStatus(server, state, new Map(), undefined, true)
-  assert.deepEqual(result.deployedBuilds, { OnDemand: '5173', Web: '6200', Console: '4455' })
+  assert.deepEqual(result.deployedBuilds, { OnDemand: '5173', 'Venio-Next': '36420', Web: '6200', Console: '4455' })
   assert.equal(result.releaseVersion, '11.8.4.2')
   assert.ok(requests.some((url) => url.includes('/id:1/log')))
   assert.ok(requests.every((url) => !url.includes('/id:2/log')))
@@ -380,7 +386,7 @@ test('reconstructs partial matched deployments across validation runs without cr
   requests = []
   middle = { id: 2, status: 'FAILURE', statusText: 'Deployment failed' }
   result = await getServerStatus(server, state, new Map(), undefined, true)
-  assert.deepEqual(result.deployedBuilds, { OnDemand: '5173' })
+  assert.deepEqual(result.deployedBuilds, { OnDemand: '5173', 'Venio-Next': '36420' })
   assert.ok(requests.every((url) => !url.includes('/id:1/log')))
 
   middle = { id: 2, status: 'SUCCESS', statusText: 'Validate QC03 6 verified 0 applied' }
